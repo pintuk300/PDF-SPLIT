@@ -1,0 +1,22 @@
+# Sample / output PDFs
+*.pdf
+
+# Compiled binaries
+*.exe
+*.dll
+*.pdb
+
+# Build / IDE / OS files
+bin/
+obj/
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local secrets / temp
+.env
+.env.*
+!.env.example
+tmp/
