@@ -5245,7 +5245,9 @@ namespace PdfSplitApp
             st.SliceDeleted.Clear(); st.SliceDeleted.Add(false);
             st.SliceCrops.Clear(); st.SliceCrops.Add(new CropInsets());
             st.Annotations.ClearAll();
+            _canvas.ClearSelection();
             _canvas.UpdateState(st);
+            RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
@@ -5281,6 +5283,7 @@ namespace PdfSplitApp
             _canvas.UpdateState(prev);
             MarkDirty();
             if (_gridMode) RebuildGridCards(false);
+            RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
@@ -5316,6 +5319,7 @@ namespace PdfSplitApp
             _canvas.UpdateState(next);
             MarkDirty();
             if (_gridMode) RebuildGridCards(false);
+            RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
@@ -6874,12 +6878,17 @@ namespace PdfSplitApp
 
         public void ClearSelection()
         {
-            _selTextIdx = -1;
-            _selSymIdx = -1;
-            _selStrokeIdx = -1;
-            _selWhiteoutIdx = -1;
-            _selImageIdx = -1;
+            SetSingleSelection(-1, -1, -1, -1, -1);
             Invalidate();
+        }
+
+        private void SetSingleSelection(int textIdx, int symIdx, int strokeIdx, int whiteoutIdx, int imageIdx)
+        {
+            _selTextIdx = textIdx;
+            _selSymIdx = symIdx;
+            _selStrokeIdx = strokeIdx;
+            _selWhiteoutIdx = whiteoutIdx;
+            _selImageIdx = imageIdx;
         }
 
         public void SetAreaOptions(AreaSelectShape shape, bool autoCut, ImageBlendMode blendMode, int blendTolerance, int featherPx)
@@ -7448,8 +7457,7 @@ namespace PdfSplitApp
             var ta = _state.Annotations.Texts[textIdx];
             _editingTextIdx = textIdx;
             _editingOrigText = ta.Text ?? "";
-            _selTextIdx = textIdx;
-            _selSymIdx = -1;
+            SetSingleSelection(textIdx, -1, -1, -1, -1);
             UpdateInlineTextBoxAppearance(ta);
             _inlineTextBox.Text = ta.Text ?? "";
             _inlineTextBox.Visible = true;
@@ -7672,6 +7680,7 @@ namespace PdfSplitApp
                 {
                     _state.Annotations.Strokes.RemoveAt(i);
                     if (_selStrokeIdx == i) _selStrokeIdx = -1;
+                    else if (_selStrokeIdx > i) _selStrokeIdx--;
                     hitAny = true;
                 }
             }
@@ -7683,6 +7692,7 @@ namespace PdfSplitApp
                 {
                     _state.Annotations.Symbols.RemoveAt(i);
                     if (_selSymIdx == i) _selSymIdx = -1;
+                    else if (_selSymIdx > i) _selSymIdx--;
                     hitAny = true;
                 }
             }
@@ -7697,6 +7707,7 @@ namespace PdfSplitApp
                         _state.Annotations.Images[i].InvalidateCache();
                         _state.Annotations.Images.RemoveAt(i);
                         if (_selImageIdx == i) _selImageIdx = -1;
+                        else if (_selImageIdx > i) _selImageIdx--;
                         hitAny = true;
                         break;
                     }
@@ -7712,6 +7723,7 @@ namespace PdfSplitApp
                     {
                         _state.Annotations.Whiteouts.RemoveAt(i);
                         if (_selWhiteoutIdx == i) _selWhiteoutIdx = -1;
+                        else if (_selWhiteoutIdx > i) _selWhiteoutIdx--;
                         hitAny = true;
                         break;
                     }
@@ -7727,6 +7739,7 @@ namespace PdfSplitApp
                     {
                         _state.Annotations.Texts.RemoveAt(i);
                         if (_selTextIdx == i) _selTextIdx = -1;
+                        else if (_selTextIdx > i) _selTextIdx--;
                         hitAny = true;
                         break;
                     }
@@ -7779,6 +7792,21 @@ namespace PdfSplitApp
             _state.EnsureSync();
             if (_hoverIndex >= _state.Cuts.Count) _hoverIndex = -1;
             if (_dragIndex >= _state.Cuts.Count) _dragIndex = -1;
+            if (_state.Annotations == null)
+            {
+                SetSingleSelection(-1, -1, -1, -1, -1);
+                _editingTextIdx = -1;
+                if (_inlineTextBox != null) _inlineTextBox.Visible = false;
+            }
+            else
+            {
+                if (_selTextIdx >= _state.Annotations.Texts.Count) _selTextIdx = -1;
+                if (_editingTextIdx >= _state.Annotations.Texts.Count) { _editingTextIdx = -1; if (_inlineTextBox != null) _inlineTextBox.Visible = false; }
+                if (_selSymIdx >= _state.Annotations.Symbols.Count) _selSymIdx = -1;
+                if (_selStrokeIdx >= _state.Annotations.Strokes.Count) _selStrokeIdx = -1;
+                if (_selWhiteoutIdx >= _state.Annotations.Whiteouts.Count) _selWhiteoutIdx = -1;
+                if (_selImageIdx >= _state.Annotations.Images.Count) _selImageIdx = -1;
+            }
             Invalidate();
         }
 
@@ -8584,10 +8612,7 @@ namespace PdfSplitApp
                         int hitW = HitTestWhiteoutAnnotation(e.Location, pr);
                         if (hitW >= 0)
                         {
-                            _selWhiteoutIdx = hitW;
-                            _selTextIdx = -1;
-                            _selSymIdx = -1;
-                            _selStrokeIdx = -1;
+                            SetSingleSelection(-1, -1, -1, hitW, -1);
                             _annotBeforeSnap = _state.Clone();
                             _draggingWhiteout = true;
                             _dragStartPts = pPt;
@@ -8632,8 +8657,7 @@ namespace PdfSplitApp
                     int hitT = HitTestTextAnnotation(e.Location, pr);
                     if (hitT >= 0)
                     {
-                        _selTextIdx = hitT;
-                        _selSymIdx = -1;
+                        SetSingleSelection(hitT, -1, -1, -1, -1);
                         _annotBeforeSnap = _state.Clone();
                         _draggingText = true;
                         _dragStartPts = pPt;
@@ -8666,8 +8690,7 @@ namespace PdfSplitApp
                     int hitS = HitTestSymbolAnnotation(e.Location, pr);
                     if (hitS >= 0)
                     {
-                        _selSymIdx = hitS;
-                        _selTextIdx = -1;
+                        SetSingleSelection(-1, hitS, -1, -1, -1);
                         _annotBeforeSnap = _state.Clone();
                         _draggingSym = true;
                         _dragStartPts = pPt;
@@ -8688,8 +8711,7 @@ namespace PdfSplitApp
                         Color = _tool == AnnotationTool.Tick ? _tickColor : _crossColor
                     };
                     _state.Annotations.Symbols.Add(sym);
-                    _selSymIdx = _state.Annotations.Symbols.Count - 1;
-                    _selTextIdx = -1;
+                    SetSingleSelection(-1, _state.Annotations.Symbols.Count - 1, -1, -1, -1);
                     if (OnAnnotationCommit != null) OnAnnotationCommit(before);
                     if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, sym);
                     Invalidate();
@@ -8824,26 +8846,22 @@ namespace PdfSplitApp
             if (e.Button == MouseButtons.Right)
             {
                 int rHitT = HitTestTextAnnotation(e.Location, pr);
-                if (rHitT >= 0) { _selTextIdx = rHitT; _selSymIdx = -1; _selStrokeIdx = -1; DeleteSelectedAnnotation(); return; }
+                if (rHitT >= 0) { SetSingleSelection(rHitT, -1, -1, -1, -1); DeleteSelectedAnnotation(); return; }
                 int rHitS = HitTestSymbolAnnotation(e.Location, pr);
-                if (rHitS >= 0) { _selSymIdx = rHitS; _selTextIdx = -1; _selStrokeIdx = -1; DeleteSelectedAnnotation(); return; }
+                if (rHitS >= 0) { SetSingleSelection(-1, rHitS, -1, -1, -1); DeleteSelectedAnnotation(); return; }
                 int rHitSt = HitTestStrokeAnnotation(e.Location, pr, false, false);
-                if (rHitSt >= 0) { _selStrokeIdx = rHitSt; _selTextIdx = -1; _selSymIdx = -1; _selWhiteoutIdx = -1; DeleteSelectedAnnotation(); return; }
+                if (rHitSt >= 0) { SetSingleSelection(-1, -1, rHitSt, -1, -1); DeleteSelectedAnnotation(); return; }
                 int rHitIm = HitTestImageAnnotation(e.Location, pr);
                 if (rHitIm >= 0)
                 {
-                    _selImageIdx = rHitIm;
-                    _selTextIdx = -1;
-                    _selSymIdx = -1;
-                    _selStrokeIdx = -1;
-                    _selWhiteoutIdx = -1;
+                    SetSingleSelection(-1, -1, -1, -1, rHitIm);
                     if (OnImageSelected != null) OnImageSelected(_state.Annotations.Images[rHitIm]);
                     Invalidate();
                     _imgCtxMenu.Show(this, e.Location);
                     return;
                 }
                 int rHitWo = HitTestWhiteoutAnnotation(e.Location, pr);
-                if (rHitWo >= 0) { _selWhiteoutIdx = rHitWo; _selTextIdx = -1; _selSymIdx = -1; _selStrokeIdx = -1; DeleteSelectedAnnotation(); return; }
+                if (rHitWo >= 0) { SetSingleSelection(-1, -1, -1, rHitWo, -1); DeleteSelectedAnnotation(); return; }
                 if (hit >= 0 && OnDeleteLine != null)
                 {
                     OnDeleteLine(hit);
@@ -8870,7 +8888,7 @@ namespace PdfSplitApp
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (_source == null || e.Button != MouseButtons.Left || _cropMode) return;
+            if (_source == null || e.Button != MouseButtons.Left || _cropMode || _tool == AnnotationTool.SplitLine) return;
             var pr = GetPageRect();
             int hitT = HitTestTextAnnotation(e.Location, pr);
             if (hitT >= 0)
@@ -8947,6 +8965,7 @@ namespace PdfSplitApp
                     {
                         bool isUniform;
                         Color srcBg = AnnotationRenderer.SamplePerimeterBgColor(snip, out isUniform);
+                        bool isSig = AnnotationRenderer.DetectLikelySignature(snip, srcBg, isUniform);
                         var clip = new ImageAnnotation
                         {
                             XPts = pdfRect.X,
@@ -8960,7 +8979,8 @@ namespace PdfSplitApp
                             BlendTolerance = _imgBlendTolerance,
                             FeatherPx = _imgFeatherPx,
                             SourceBgColor = srcBg,
-                            TargetBgColor = srcBg
+                            TargetBgColor = srcBg,
+                            IsSignature = isSig
                         };
                         if (_areaAutoCut && _state.Annotations != null)
                         {
@@ -9036,10 +9056,7 @@ namespace PdfSplitApp
                             (int)Math.Ceiling(srF.Right) + 10, (int)Math.Ceiling(srF.Bottom) + 10);
                         wo.Color = SampleAutoBgAtScreenRect(sampleR, pr2, true);
                     }
-                    _selWhiteoutIdx = _state.Annotations.Whiteouts.IndexOf(wo);
-                    _selTextIdx = -1;
-                    _selSymIdx = -1;
-                    _selStrokeIdx = -1;
+                    SetSingleSelection(-1, -1, -1, _state.Annotations.Whiteouts.IndexOf(wo), -1);
                     if (before != null && OnAnnotationCommit != null) OnAnnotationCommit(before);
                     if (OnWhiteoutSelected != null) OnWhiteoutSelected(wo);
                 }
@@ -9079,9 +9096,7 @@ namespace PdfSplitApp
                 // Auto-select just-drawn Highlighter so user can immediately fine-tune Opacity/Color in real time!
                 if (wasHi && finishedIdx >= 0)
                 {
-                    _selStrokeIdx = finishedIdx;
-                    _selTextIdx = -1;
-                    _selSymIdx = -1;
+                    SetSingleSelection(-1, -1, finishedIdx, -1, -1);
                 }
                 Invalidate();
                 return;
