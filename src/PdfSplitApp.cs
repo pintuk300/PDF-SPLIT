@@ -2975,12 +2975,18 @@ namespace PdfSplitApp
                 e.SuppressKeyPress = true;
                 DuplicateSelectedImageAction();
             }
-            else if (!_txtOutputName.Focused && !_gridMode && (e.KeyCode == Keys.Delete || e.KeyCode == Keys.Back) && _canvas.HasSelectedAnnotation)
+            else if (!IsAnyTextInputFocused() && !_gridMode && (e.KeyCode == Keys.Delete || e.KeyCode == Keys.Back) && _canvas.HasSelectedAnnotation)
             {
                 e.SuppressKeyPress = true;
                 _canvas.DeleteSelectedAnnotation();
             }
-            else if (!_txtOutputName.Focused && !_gridMode && _canvas.HasSelectedNudgeable &&
+            else if (!IsAnyTextInputFocused() && !_gridMode && _canvas.HasSelectedCut && (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down))
+            {
+                e.SuppressKeyPress = true;
+                float step = e.Shift ? 5f : 0.75f;
+                _canvas.NudgeSelectedCut(e.KeyCode == Keys.Up ? -step : step);
+            }
+            else if (!IsAnyTextInputFocused() && !_gridMode && _canvas.HasSelectedNudgeable &&
                      (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right || e.KeyCode == Keys.Up || e.KeyCode == Keys.Down))
             {
                 e.SuppressKeyPress = true;
@@ -2989,15 +2995,15 @@ namespace PdfSplitApp
                 float dy = e.KeyCode == Keys.Up ? -step : (e.KeyCode == Keys.Down ? step : 0f);
                 _canvas.NudgeSelectedAnnotation(dx, dy);
             }
-            else if (!_txtOutputName.Focused && !_gridMode && (e.KeyCode == Keys.Right || e.KeyCode == Keys.PageDown)) { e.SuppressKeyPress = true; GoNextPage(); }
-            else if (!_txtOutputName.Focused && !_gridMode && (e.KeyCode == Keys.Left || e.KeyCode == Keys.PageUp)) { e.SuppressKeyPress = true; GoPrevPage(); }
-            else if (!_txtOutputName.Focused && !_gridMode && e.KeyCode == Keys.Home) { e.SuppressKeyPress = true; ScrollToTop(); }
-            else if (!_txtOutputName.Focused && !_gridMode && e.KeyCode == Keys.End) { e.SuppressKeyPress = true; ScrollToBottom(); }
-            else if (!_txtOutputName.Focused && !e.Control && e.KeyCode == Keys.G) { e.SuppressKeyPress = true; ToggleGridMode(); }
-            else if (!_txtOutputName.Focused && !e.Control && !_gridMode && e.KeyCode == Keys.C) { e.SuppressKeyPress = true; ToggleCropMode(); }
-            else if (!_txtOutputName.Focused && !e.Control && !_gridMode && e.KeyCode == Keys.E) { e.SuppressKeyPress = true; if (_cropMode) ToggleCropMode(); SelectAnnotationTool(AnnotationTool.Eraser); }
-            else if (!_txtOutputName.Focused && !e.Control && !_gridMode && e.KeyCode == Keys.M) { e.SuppressKeyPress = true; if (_cropMode) ToggleCropMode(); SelectAnnotationTool(AnnotationTool.SelectArea); }
-            else if (!_txtOutputName.Focused && !e.Control && !_gridMode && _activeTool == AnnotationTool.Eraser && e.KeyCode == Keys.OemOpenBrackets)
+            else if (!IsAnyTextInputFocused() && !_gridMode && (e.KeyCode == Keys.Right || e.KeyCode == Keys.PageDown)) { e.SuppressKeyPress = true; GoNextPage(); }
+            else if (!IsAnyTextInputFocused() && !_gridMode && (e.KeyCode == Keys.Left || e.KeyCode == Keys.PageUp)) { e.SuppressKeyPress = true; GoPrevPage(); }
+            else if (!IsAnyTextInputFocused() && !_gridMode && e.KeyCode == Keys.Home) { e.SuppressKeyPress = true; ScrollToTop(); }
+            else if (!IsAnyTextInputFocused() && !_gridMode && e.KeyCode == Keys.End) { e.SuppressKeyPress = true; ScrollToBottom(); }
+            else if (!IsAnyTextInputFocused() && !e.Control && e.KeyCode == Keys.G) { e.SuppressKeyPress = true; ToggleGridMode(); }
+            else if (!IsAnyTextInputFocused() && !e.Control && !_gridMode && e.KeyCode == Keys.C) { e.SuppressKeyPress = true; ToggleCropMode(); }
+            else if (!IsAnyTextInputFocused() && !e.Control && !_gridMode && e.KeyCode == Keys.E) { e.SuppressKeyPress = true; if (_cropMode) ToggleCropMode(); SelectAnnotationTool(AnnotationTool.Eraser); }
+            else if (!IsAnyTextInputFocused() && !e.Control && !_gridMode && e.KeyCode == Keys.M) { e.SuppressKeyPress = true; if (_cropMode) ToggleCropMode(); SelectAnnotationTool(AnnotationTool.SelectArea); }
+            else if (!IsAnyTextInputFocused() && !e.Control && !_gridMode && _activeTool == AnnotationTool.Eraser && e.KeyCode == Keys.OemOpenBrackets)
             {
                 e.SuppressKeyPress = true;
                 float step = _eraserRadiusPts > 30f ? 6f : (_eraserRadiusPts > 14f ? 4f : 2f);
@@ -3005,7 +3011,7 @@ namespace PdfSplitApp
                 PushToolSettingsToCanvas();
                 RebuildAnnotOptionsPanel();
             }
-            else if (!_txtOutputName.Focused && !e.Control && !_gridMode && _activeTool == AnnotationTool.Eraser && e.KeyCode == Keys.OemCloseBrackets)
+            else if (!IsAnyTextInputFocused() && !e.Control && !_gridMode && _activeTool == AnnotationTool.Eraser && e.KeyCode == Keys.OemCloseBrackets)
             {
                 e.SuppressKeyPress = true;
                 float step = _eraserRadiusPts >= 30f ? 6f : (_eraserRadiusPts >= 14f ? 4f : 2f);
@@ -3019,6 +3025,17 @@ namespace PdfSplitApp
             else if (!_gridMode && _activeTool != AnnotationTool.None && e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; SelectAnnotationTool(AnnotationTool.None); }
             else if (!_gridMode && _activeTool == AnnotationTool.None && _canvas.HasSelectedAnnotation && e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; _canvas.ClearSelection(); RebuildAnnotOptionsPanel(); }
             else if (_gridMode && e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; ToggleGridMode(); }
+        }
+
+        private bool IsAnyTextInputFocused()
+        {
+            if (_txtOutputName != null && _txtOutputName.Focused) return true;
+            if (_canvas != null && _canvas.IsInlineTextEditing) return true;
+            var ac = ActiveControl;
+            if (ac is TextBoxBase) return true;
+            var cb = ac as ComboBox;
+            if (cb != null && cb.DropDownStyle == ComboBoxStyle.DropDown) return true;
+            return false;
         }
 
         private int MaxScrollY { get { return Math.Max(0, _canvas.ContentHeight - Math.Max(1, _canvas.ClientSize.Height)); } }
@@ -4358,7 +4375,15 @@ namespace PdfSplitApp
                 for (int s = 0; s < st.SliceCrops.Count; s++)
                     st.SliceCrops[s] = _globalCropTemplate;
             }
+            int newIdx = -1;
+            double bestD = double.MaxValue;
+            for (int i = 0; i < st.Cuts.Count; i++)
+            {
+                double d = Math.Abs(st.Cuts[i] - yPts);
+                if (d < bestD) { bestD = d; newIdx = i; }
+            }
             _canvas.UpdateState(st);
+            _canvas.SelectCutIndex(newIdx);
             if (_activeTool == AnnotationTool.SplitLine) RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
@@ -4386,8 +4411,9 @@ namespace PdfSplitApp
             var before = st.Clone();
             before.Cuts[index] = oldYPts;
             PushUndoSnapshot(_currentPage, before);
-            st.MoveCutCommit(index, newYPts);
+            int movedIdx = st.MoveCutCommit(index, newYPts);
             _canvas.UpdateState(st);
+            _canvas.SelectCutIndex(movedIdx);
             UpdateUiState();
         }
 
@@ -6659,6 +6685,8 @@ namespace PdfSplitApp
         private int _selStrokeIdx = -1;
         private int _selWhiteoutIdx = -1;
         private int _selImageIdx = -1;
+        private int _selCutIdx = -1;
+        private RectangleF _selCutDelRect = RectangleF.Empty;
         private bool _draggingText = false;
         private bool _draggingSym = false;
         private bool _draggingStroke = false;
@@ -6716,8 +6744,10 @@ namespace PdfSplitApp
         public int SelectedStrokeIndex { get { return _selStrokeIdx; } }
         public int SelectedWhiteoutIndex { get { return _selWhiteoutIdx; } }
         public int SelectedImageIndex { get { return _selImageIdx; } }
+        public int SelectedCutIndex { get { return _selCutIdx; } }
+        public bool HasSelectedCut { get { return _selCutIdx >= 0 && _state != null && _state.Cuts != null && _selCutIdx < _state.Cuts.Count; } }
         public bool IsInlineTextEditing { get { return _editingTextIdx >= 0 && _inlineTextBox != null && _inlineTextBox.Visible; } }
-        public bool HasSelectedAnnotation { get { return _selTextIdx >= 0 || _selSymIdx >= 0 || _selStrokeIdx >= 0 || _selWhiteoutIdx >= 0 || _selImageIdx >= 0; } }
+        public bool HasSelectedAnnotation { get { return _selTextIdx >= 0 || _selSymIdx >= 0 || _selStrokeIdx >= 0 || _selWhiteoutIdx >= 0 || _selImageIdx >= 0 || HasSelectedCut; } }
         public bool HasSelectedNudgeable { get { return _selImageIdx >= 0 || _selWhiteoutIdx >= 0 || _selTextIdx >= 0 || _selSymIdx >= 0; } }
         public bool HasPersistedAreaSelection { get { return _hasPersistedSel; } }
 
@@ -6878,6 +6908,10 @@ namespace PdfSplitApp
             {
                 if (_selImageIdx >= 0) { _selImageIdx = -1; }
             }
+            if (!isNeutralOrSelect && tool != AnnotationTool.SplitLine)
+            {
+                if (_selCutIdx >= 0) { _selCutIdx = -1; }
+            }
             if (tool != AnnotationTool.SelectArea) { _selectingArea = false; _lassoPts.Clear(); ClearPersistedAreaSelection(); }
             Invalidate();
         }
@@ -6905,6 +6939,32 @@ namespace PdfSplitApp
             _selStrokeIdx = strokeIdx;
             _selWhiteoutIdx = whiteoutIdx;
             _selImageIdx = imageIdx;
+            _selCutIdx = -1;
+        }
+
+        public void SelectCutIndex(int cutIdx)
+        {
+            if (_state != null && _state.Cuts != null && cutIdx >= 0 && cutIdx < _state.Cuts.Count)
+            {
+                SetSingleSelection(-1, -1, -1, -1, -1);
+                _selCutIdx = cutIdx;
+                Invalidate();
+            }
+            else
+            {
+                _selCutIdx = -1;
+                Invalidate();
+            }
+        }
+
+        public void NudgeSelectedCut(float dyPts)
+        {
+            if (!HasSelectedCut || _pdfH <= 4.0) return;
+            int idx = _selCutIdx;
+            double oldY = _state.Cuts[idx];
+            double newY = Math.Max(1.0, Math.Min(_pdfH - 1.0, oldY + dyPts));
+            if (Math.Abs(newY - oldY) < 0.05) return;
+            if (OnMoveLineCommit != null) OnMoveLineCommit(idx, oldY, newY);
         }
 
         public void SetAreaOptions(AreaSelectShape shape, bool autoCut, ImageBlendMode blendMode, int blendTolerance, int featherPx)
@@ -7451,6 +7511,15 @@ namespace PdfSplitApp
                 if (OnImageSelected != null) OnImageSelected(null);
                 Invalidate();
             }
+            else if (HasSelectedCut && OnDeleteLine != null)
+            {
+                int idx = _selCutIdx;
+                _selCutIdx = -1;
+                _selCutDelRect = RectangleF.Empty;
+                _hoverIndex = -1;
+                OnDeleteLine(idx);
+                Invalidate();
+            }
         }
 
         private PointF ScreenToPdfPt(Point pt, Rectangle pr)
@@ -7784,6 +7853,8 @@ namespace PdfSplitApp
             _selStrokeIdx = -1;
             _selWhiteoutIdx = -1;
             _selImageIdx = -1;
+            _selCutIdx = -1;
+            _selCutDelRect = RectangleF.Empty;
             _selectingArea = false;
             _lassoPts.Clear();
             ClearPersistedAreaSelection();
@@ -7808,6 +7879,7 @@ namespace PdfSplitApp
             _state.EnsureSync();
             if (_hoverIndex >= _state.Cuts.Count) _hoverIndex = -1;
             if (_dragIndex >= _state.Cuts.Count) _dragIndex = -1;
+            if (_selCutIdx >= _state.Cuts.Count) _selCutIdx = -1;
             if (_state.Annotations == null)
             {
                 SetSingleSelection(-1, -1, -1, -1, -1);
@@ -8307,7 +8379,8 @@ namespace PdfSplitApp
 
             if (_tool == AnnotationTool.SplitLine)
             {
-                if (hit >= 0) Cursor = Cursors.SizeNS;
+                if (!_selCutDelRect.IsEmpty && _selCutDelRect.Contains(e.Location)) Cursor = Cursors.Hand;
+                else if (hit >= 0) Cursor = Cursors.SizeNS;
                 else if (onPage) Cursor = Cursors.Cross;
                 else Cursor = Cursors.Default;
                 if (changed) Invalidate();
@@ -8357,7 +8430,8 @@ namespace PdfSplitApp
                 return;
             }
 
-            if (!_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location)) Cursor = Cursors.Hand;
+            if ((!_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location)) ||
+                (!_selCutDelRect.IsEmpty && _selCutDelRect.Contains(e.Location))) Cursor = Cursors.Hand;
             else if (HitTestImageCorner(e.Location) >= 0)
             {
                 int ci = HitTestImageCorner(e.Location);
@@ -8370,7 +8444,7 @@ namespace PdfSplitApp
             }
             else if (!_selResizeRect.IsEmpty && _selResizeRect.Contains(e.Location)) Cursor = Cursors.SizeNWSE;
             else if (HitTestTextAnnotation(e.Location, pr) >= 0 || HitTestSymbolAnnotation(e.Location, pr) >= 0 || HitTestImageAnnotation(e.Location, pr) >= 0 || HitTestStrokeAnnotation(e.Location, pr, false, false) >= 0 || HitTestWhiteoutAnnotation(e.Location, pr) >= 0) Cursor = Cursors.SizeAll;
-            else if (hit >= 0 && _tool == AnnotationTool.None) Cursor = Cursors.SizeNS;
+            else if (hit >= 0 && (_tool == AnnotationTool.None || _tool == AnnotationTool.SelectCut)) Cursor = Cursors.SizeNS;
             else Cursor = Cursors.Default;
 
             if (changed) Invalidate();
@@ -8441,14 +8515,21 @@ namespace PdfSplitApp
             }
             if (_cropMode) return;
 
-            // Priority 2.5: SplitLine mode ONLY draws / adjusts / deletes horizontal red split lines!
+            // Priority 2.5: SplitLine mode ONLY draws / selects / adjusts / deletes horizontal red split lines!
             if (_tool == AnnotationTool.SplitLine)
             {
+                if (e.Button == MouseButtons.Left && !_selCutDelRect.IsEmpty && _selCutDelRect.Contains(e.Location) && HasSelectedCut)
+                {
+                    DeleteSelectedAnnotation();
+                    return;
+                }
                 int slHit = HitTestLine(e.Location, pr);
                 if (e.Button == MouseButtons.Right)
                 {
                     if (slHit >= 0 && OnDeleteLine != null)
                     {
+                        _selCutIdx = -1;
+                        _selCutDelRect = RectangleF.Empty;
                         OnDeleteLine(slHit);
                         _hoverIndex = -1;
                         Cursor = Cursors.Cross;
@@ -8459,6 +8540,7 @@ namespace PdfSplitApp
                 {
                     if (slHit >= 0)
                     {
+                        SelectCutIndex(slHit);
                         _dragIndex = slHit;
                         _dragOrigY = _state.Cuts[slHit];
                         Capture = true;
@@ -8473,8 +8555,10 @@ namespace PdfSplitApp
                 return;
             }
 
-            // Priority 3: Selected annotation delete 'x' button or corner resize handle
-            if (e.Button == MouseButtons.Left && !_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location))
+            // Priority 3: Selected annotation / split-line delete 'x' button or corner resize handle
+            if (e.Button == MouseButtons.Left &&
+                ((!_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location)) ||
+                 (!_selCutDelRect.IsEmpty && _selCutDelRect.Contains(e.Location))))
             {
                 DeleteSelectedAnnotation();
                 return;
@@ -8887,16 +8971,24 @@ namespace PdfSplitApp
                 return;
             }
 
-            if (e.Button == MouseButtons.Left && _tool == AnnotationTool.None)
+            if (e.Button == MouseButtons.Left && (_tool == AnnotationTool.None || _tool == AnnotationTool.SelectCut))
             {
                 if (hit >= 0)
                 {
+                    SelectCutIndex(hit);
                     _dragIndex = hit;
                     _dragOrigY = _state.Cuts[hit];
                     Capture = true;
                     Cursor = Cursors.SizeNS;
+                    if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
                     Invalidate();
                     return;
+                }
+                if (_selCutIdx >= 0)
+                {
+                    _selCutIdx = -1;
+                    _selCutDelRect = RectangleF.Empty;
+                    Invalidate();
                 }
             }
         }
@@ -9598,20 +9690,49 @@ namespace PdfSplitApp
                     _badgeBg, Brushes.White, _tagFont);
             }
 
-            // Draw visible red cut lines
+            // Draw visible red cut lines (supports Select + Blue-ringed handles + red '×' chip + Delete key + ↑/↓ nudge!)
+            _selCutDelRect = RectangleF.Empty;
             for (int i = 0; i < _state.Cuts.Count; i++)
             {
                 float ly = PdfYToScreenY(_state.Cuts[i], pr);
                 if (ly < -30 || ly > ClientSize.Height + 30) continue;
 
-                bool active = (i == _dragIndex) || (i == _hoverIndex && _dragIndex < 0);
+                bool selected = (i == _selCutIdx);
+                bool active = selected || (i == _dragIndex) || (i == _hoverIndex && _dragIndex < 0);
                 var pen = active ? _redActivePen : _redPen;
 
+                if (selected)
+                {
+                    using (var halo = new Pen(Color.FromArgb(90, 37, 99, 235), 5.5f))
+                        g.DrawLine(halo, visLeft, ly, visRight, ly);
+                }
                 g.DrawLine(pen, visLeft, ly, visRight, ly);
 
-                float hr = active ? 5.5f : 3.5f;
-                g.FillEllipse(_handleBrush, visLeft - hr, ly - hr, hr * 2, hr * 2);
-                g.FillEllipse(_handleBrush, visRight - hr, ly - hr, hr * 2, hr * 2);
+                float hr = selected ? 6.0f : (active ? 5.5f : 3.5f);
+                if (selected)
+                {
+                    g.FillEllipse(_selHandleBrush, visLeft - hr, ly - hr, hr * 2, hr * 2);
+                    g.DrawEllipse(_selHandlePen, visLeft - hr, ly - hr, hr * 2, hr * 2);
+                    g.FillEllipse(_selHandleBrush, visRight - hr, ly - hr, hr * 2, hr * 2);
+                    g.DrawEllipse(_selHandlePen, visRight - hr, ly - hr, hr * 2, hr * 2);
+
+                    // Clickable red '×' delete chip at right side of selected split line
+                    float dx = Math.Min(ClientSize.Width - 16f, visRight - 22f);
+                    float dy = ly;
+                    var dr = new RectangleF(dx - 9f, dy - 9f, 18f, 18f);
+                    g.FillEllipse(_selDelBrush, dr);
+                    using (var xp = new Pen(Color.White, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        g.DrawLine(xp, dx - 3.6f, dy - 3.6f, dx + 3.6f, dy + 3.6f);
+                        g.DrawLine(xp, dx + 3.6f, dy - 3.6f, dx - 3.6f, dy + 3.6f);
+                    }
+                    _selCutDelRect = new RectangleF(dx - 11f, dy - 11f, 22f, 22f);
+                }
+                else
+                {
+                    g.FillEllipse(_handleBrush, visLeft - hr, ly - hr, hr * 2, hr * 2);
+                    g.FillEllipse(_handleBrush, visRight - hr, ly - hr, hr * 2, hr * 2);
+                }
 
                 if (active)
                 {
@@ -9619,7 +9740,9 @@ namespace PdfSplitApp
                     double pct = (_pdfH > 0) ? (_state.Cuts[i] / _pdfH * 100.0) : 0;
                     string msg = (i == _dragIndex)
                         ? string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  ({1:0}%)", yMm, pct)
-                        : string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  •  Drag: Adjust  •  Right-Click: Delete Line", yMm);
+                        : (selected
+                            ? string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  •  Del: Delete  •  ↑/↓: Nudge  •  Drag: Adjust", yMm)
+                            : string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  •  Click: Select  •  Drag: Adjust  •  Right-Click: Delete", yMm));
                     float pillY = ly - 26;
                     if (pillY < Math.Max(4, pr.Top + 4)) pillY = ly + 7;
                     DrawPill(g, visLeft + 14, pillY, msg, _badgeBg, Brushes.White, _badgeFont);
