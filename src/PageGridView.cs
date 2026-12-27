@@ -19,6 +19,7 @@ namespace PdfSplitApp
         public CropInsets Crop;
         public string ThumbCacheKey;
         public bool IsImage;
+        public bool HasDirectThumb;
         public string SourceLabel;
     }
 
@@ -47,6 +48,8 @@ namespace PdfSplitApp
         public event Action<int> OnAddFilesRequested;          // (insertBeforeIndex)
         public event Action<int> OnWheelScroll;
         public event Action OnContentMetricsChanged;
+        public event Action<int, int, int> OnVisibleRangeChanged; // (firstVis, lastVis, cols)
+        private int _lastFirstVis = -1, _lastLastVis = -1, _lastCols = -1;
 
         private enum BarBtn { None, RotateCW, RotateCCW, Delete, Restore }
         private struct BarBtnRect { public int CardIndex; public BarBtn Kind; public RectangleF Rect; }
@@ -242,6 +245,8 @@ namespace PdfSplitApp
         public void SetCards(List<GridCardModel> cards)
         {
             Cards = cards ?? new List<GridCardModel>();
+            _lastFirstVis = -1;
+            _lastLastVis = -1;
             if (_hoverCard >= Cards.Count) _hoverCard = -1;
             _hoverAddTile = false;
             _pressCard = -1;
@@ -639,6 +644,24 @@ namespace PdfSplitApp
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int cols, startX, stepX, stepY;
             GetGridMetrics(out cols, out startX, out stepX, out stepY);
+            if (Cards.Count > 0)
+            {
+                int firstRow = Math.Max(0, (ScrollY - OUTER_PAD) / stepY);
+                int lastRow = Math.Max(firstRow, (ScrollY + Math.Max(1, ClientSize.Height) - OUTER_PAD) / stepY);
+                int firstVis = Math.Max(0, Math.Min(Cards.Count - 1, firstRow * cols));
+                int lastVis = Math.Max(firstVis, Math.Min(Cards.Count - 1, (lastRow + 1) * cols - 1));
+                if (firstVis != _lastFirstVis || lastVis != _lastLastVis || cols != _lastCols)
+                {
+                    _lastFirstVis = firstVis;
+                    _lastLastVis = lastVis;
+                    _lastCols = cols;
+                    if (OnVisibleRangeChanged != null) OnVisibleRangeChanged(firstVis, lastVis, cols);
+                }
+            }
+            else if (_lastFirstVis != -1)
+            {
+                _lastFirstVis = -1; _lastLastVis = -1;
+            }
 
             int outputNum = 0;
             for (int i = 0; i < Cards.Count; i++)

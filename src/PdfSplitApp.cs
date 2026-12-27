@@ -729,6 +729,14 @@ namespace PdfSplitApp
         private readonly LinkedList<string> _thumbLru = new LinkedList<string>();
         private const int MAX_THUMB_CACHE = 180;
         private readonly HashSet<string> _thumbInFlight = new HashSet<string>();
+        private readonly HashSet<string> _thumbFailed = new HashSet<string>();
+        private List<GridCardModel> _gridCardsSnap = new List<GridCardModel>();
+        private bool _thumbWorkerRunning = false;
+        private int _thumbWorkerToken = 0;
+        private int _gridFirstVis = 0;
+        private int _gridLastVis = 7;
+        private int _gridCols = 4;
+        private volatile bool _pauseBgPrefetch = false;
         private int _thumbGen = 0;
         private readonly System.Windows.Forms.Timer _thumbRepaintTimer;
         private bool _thumbRepaintPending = false;
@@ -783,7 +791,7 @@ namespace PdfSplitApp
             AllowDrop = true;
             Icon = CreateAppIcon();
 
-            _thumbRepaintTimer = new System.Windows.Forms.Timer { Interval = 45 };
+            _thumbRepaintTimer = new System.Windows.Forms.Timer { Interval = 20 };
             _thumbRepaintTimer.Tick += (s, e) =>
             {
                 if (_thumbRepaintPending)
@@ -1284,6 +1292,16 @@ namespace PdfSplitApp
             _gridCanvas.OnAddFilesRequested += PromptAddExternalFiles;
             _gridCanvas.OnWheelScroll += Grid_WheelScroll;
             _gridCanvas.OnContentMetricsChanged += UpdateGridScrollbar;
+            _gridCanvas.OnVisibleRangeChanged += (fv, lv, cols) =>
+            {
+                lock (_thumbLock)
+                {
+                    _gridFirstVis = fv;
+                    _gridLastVis = lv;
+                    _gridCols = Math.Max(1, cols);
+                    EnsureThumbWorkerLocked(Volatile.Read(ref _thumbGen));
+                }
+            };
             _gridVScroll.Scroll += (s, e) =>
             {
                 if (_suppressScrollEvent) return;
@@ -4097,7 +4115,7 @@ namespace PdfSplitApp
 
             if (!src.IsVirtualTiled && _loadedPages.Count > 1)
             {
-                foreach (int nb in new[] { pno + 1, pno - 1 })
+                foreach (int nb in new[] { pno + 1, pno + 2, pno - 1 })
                 {
                     if (nb < 0 || nb >= _loadedPages.Count) continue;
                     var nbLp = _loadedPages[nb];
@@ -4214,7 +4232,8 @@ namespace PdfSplitApp
 
         private Bitmap RenderTileFromDoc(PdfDocument doc, TileDef tile, int destWidth)
         {
-            byte[] pngBytes;
+            byte[] bmpBytes = null;
+            int ilen = 0;
             lock (_winrtLock)
             {
                 if (doc == null || tile.DocPageIndex >= doc.PageCount) return null;
@@ -4231,34 +4250,25 @@ namespace PdfSplitApp
                         {
                             DestinationWidth = dw,
                             DestinationHeight = dh,
+                            BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.BmpEncoderId,
                             BackgroundColor = Windows.UI.ColorHelper.FromArgb(255, 255, 255, 255)
                         };
                         WinRtSync.Await(page.RenderToStreamAsync(ras, opts));
                         ulong len = ras.Size;
-                        if (len == 0) return null;
+                        if (len == 0 || len > 512UL * 1024 * 1024) return null;
+                        ilen = (int)len;
                         ras.Seek(0);
                         using (var dr = new DataReader(ras))
                         {
-                            WinRtSync.Await(dr.LoadAsync((uint)len));
-                            pngBytes = new byte[len];
-                            dr.ReadBytes(pngBytes);
+                            WinRtSync.Await(dr.LoadAsync((uint)ilen));
+                            bmpBytes = new byte[ilen];
+                            dr.ReadBytes(bmpBytes);
                         }
                     }
                 }
             }
 
-            using (var ms = new MemoryStream(pngBytes))
-            using (var raw = new Bitmap(ms))
-            {
-                var fast = new Bitmap(raw.Width, raw.Height, PixelFormat.Format32bppPArgb);
-                using (var g = Graphics.FromImage(fast))
-                {
-                    g.CompositingMode = CompositingMode.SourceCopy;
-                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                    g.DrawImageUnscaled(raw, 0, 0);
-                }
-                return fast;
-            }
+            return DecodeRawBmpToBitmap(bmpBytes, ilen, false);
         }
 
         private void StoreInCache(string key, Bitmap bmp)
@@ -4482,6 +4492,9 @@ namespace PdfSplitApp
                 _thumbCache.Clear();
                 _thumbLru.Clear();
                 _thumbInFlight.Clear();
+                _thumbFailed.Clear();
+                _thumbWorkerRunning = false;
+                _thumbWorkerToken++;
             }
         }
 
@@ -4695,12 +4708,22 @@ namespace PdfSplitApp
                     Crop = cr,
                     ThumbCacheKey = tkey,
                     IsImage = lp.IsImage,
+                    HasDirectThumb = lp.IsImage && cr.IsZero && st.Cuts.Count == 0 && sd != null && sd.ThumbBmp != null,
                     SourceLabel = badge
                 });
             }
             if (resetScroll) _gridCanvas.ScrollY = 0;
+            lock (_thumbLock)
+            {
+                _gridCardsSnap = new List<GridCardModel>(cards);
+                if (resetScroll) { _gridFirstVis = 0; _gridLastVis = Math.Min(Math.Max(0, cards.Count - 1), 11); }
+            }
             _gridCanvas.SetCards(cards);
             UpdateGridScrollbar();
+            lock (_thumbLock)
+            {
+                EnsureThumbWorkerLocked(Volatile.Read(ref _thumbGen));
+            }
         }
 
         private void UpdateGridScrollbar()
@@ -4928,43 +4951,128 @@ namespace PdfSplitApp
                     drawAction(bmp);
                     return true;
                 }
+                EnsureThumbWorkerLocked(Volatile.Read(ref _thumbGen));
             }
-            RequestGridThumbAsync(card, Volatile.Read(ref _thumbGen));
             return false;
         }
 
-        private void RequestGridThumbAsync(GridCardModel card, int gen)
+        private GridCardModel PickNextGridThumbLocked()
         {
-            lock (_thumbLock)
+            var snap = _gridCardsSnap;
+            int n = snap.Count;
+            if (n == 0) return null;
+
+            int fv = Math.Max(0, Math.Min(n - 1, _gridFirstVis));
+            int lv = Math.Max(fv, Math.Min(n - 1, _gridLastVis));
+            int cols = Math.Max(1, _gridCols);
+
+            // Priority 1: currently visible cards (instant stop-and-show on fast scroll!)
+            for (int i = fv; i <= lv; i++)
             {
-                if (_thumbCache.ContainsKey(card.ThumbCacheKey) || !_thumbInFlight.Add(card.ThumbCacheKey))
-                    return;
+                var c = snap[i];
+                if (c.HasDirectThumb) continue;
+                if (!_thumbCache.ContainsKey(c.ThumbCacheKey) && !_thumbInFlight.Contains(c.ThumbCacheKey) && !_thumbFailed.Contains(c.ThumbCacheKey))
+                    return c;
             }
+
+            // Priority 2: idle ahead pre-warm (next 6 rows = ~24 pages ready in 0ms when scrolling down!)
+            int aheadEnd = Math.Min(n - 1, lv + cols * 6);
+            for (int i = lv + 1; i <= aheadEnd; i++)
+            {
+                var c = snap[i];
+                if (c.HasDirectThumb) continue;
+                if (!_thumbCache.ContainsKey(c.ThumbCacheKey) && !_thumbInFlight.Contains(c.ThumbCacheKey) && !_thumbFailed.Contains(c.ThumbCacheKey))
+                    return c;
+            }
+
+            // Priority 3: idle behind pre-warm (previous 2 rows = ~8 pages ready when scrolling up!)
+            int backStart = Math.Max(0, fv - cols * 2);
+            for (int i = fv - 1; i >= backStart; i--)
+            {
+                var c = snap[i];
+                if (c.HasDirectThumb) continue;
+                if (!_thumbCache.ContainsKey(c.ThumbCacheKey) && !_thumbInFlight.Contains(c.ThumbCacheKey) && !_thumbFailed.Contains(c.ThumbCacheKey))
+                    return c;
+            }
+
+            return null;
+        }
+
+        private void EnsureThumbWorkerLocked(int gen)
+        {
+            if (_thumbWorkerRunning || !_gridMode || _pauseBgPrefetch || IsDisposed) return;
+            if (PickNextGridThumbLocked() == null) return;
+
+            _thumbWorkerRunning = true;
+            int myToken = ++_thumbWorkerToken;
+
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
                 {
-                    if (gen != Volatile.Read(ref _thumbGen)) return;
-                    Bitmap thumb = RenderSliceThumbnail(card);
-                    if (thumb == null) return;
-                    lock (_thumbLock)
+                    while (!IsDisposed && _gridMode && !_pauseBgPrefetch && gen == Volatile.Read(ref _thumbGen))
                     {
-                        if (gen == Volatile.Read(ref _thumbGen))
+                        GridCardModel card;
+                        lock (_thumbLock)
                         {
-                            StoreThumbLruLocked(card.ThumbCacheKey, thumb);
+                            if (_thumbWorkerToken != myToken || gen != Volatile.Read(ref _thumbGen)) return;
+                            card = PickNextGridThumbLocked();
+                            if (card == null)
+                            {
+                                _thumbWorkerRunning = false;
+                                return;
+                            }
+                            _thumbInFlight.Add(card.ThumbCacheKey);
                         }
-                        else
+
+                        Bitmap thumb = null;
+                        try
                         {
-                            thumb.Dispose();
-                            return;
+                            thumb = RenderSliceThumbnail(card);
+                            if (thumb != null)
+                            {
+                                bool stored = false;
+                                lock (_thumbLock)
+                                {
+                                    if (gen == Volatile.Read(ref _thumbGen) && _thumbWorkerToken == myToken)
+                                    {
+                                        StoreThumbLruLocked(card.ThumbCacheKey, thumb);
+                                        stored = true;
+                                    }
+                                }
+                                if (stored) ScheduleThumbRepaint();
+                                else thumb.Dispose();
+                            }
+                            else
+                            {
+                                lock (_thumbLock)
+                                {
+                                    if (gen == Volatile.Read(ref _thumbGen) && _thumbWorkerToken == myToken)
+                                        _thumbFailed.Add(card.ThumbCacheKey);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            if (thumb != null) { try { thumb.Dispose(); } catch { } }
+                            lock (_thumbLock)
+                            {
+                                if (gen == Volatile.Read(ref _thumbGen) && _thumbWorkerToken == myToken)
+                                    _thumbFailed.Add(card.ThumbCacheKey);
+                            }
+                        }
+                        finally
+                        {
+                            lock (_thumbLock) _thumbInFlight.Remove(card.ThumbCacheKey);
                         }
                     }
-                    ScheduleThumbRepaint();
                 }
-                catch { }
                 finally
                 {
-                    lock (_thumbLock) _thumbInFlight.Remove(card.ThumbCacheKey);
+                    lock (_thumbLock)
+                    {
+                        if (_thumbWorkerToken == myToken) _thumbWorkerRunning = false;
+                    }
                 }
             });
         }
@@ -5051,9 +5159,11 @@ namespace PdfSplitApp
                                         new RectangleF(0, srcY, tbmp.Width, srcH), GraphicsUnit.Pixel);
                                 }
                             }
-                            var stAnn = GetOrCreateState(pno).Annotations;
-                            if (stAnn != null && stAnn.HasAny)
-                                AnnotationRenderer.DrawOnGraphics(g, stAnn, 0, card.YTopPts, 0, 0, pScale, pScale, -1);
+                            PageEditState stAnn1;
+                            lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn1); }
+                            var ann1 = stAnn1 != null ? stAnn1.Annotations : null;
+                            if (ann1 != null && ann1.HasAny)
+                                AnnotationRenderer.DrawOnGraphics(g, ann1, 0, card.YTopPts, 0, 0, pScale, pScale, -1);
                         }
                         return ApplyCropToThumb(outBmp, vw, previewPtsH, card.Crop);
                     }
@@ -5092,9 +5202,11 @@ namespace PdfSplitApp
                                     new RectangleF(0, srcY, tbmp.Width, srcH), GraphicsUnit.Pixel);
                             }
                         }
-                        var stAnn2 = GetOrCreateState(pno).Annotations;
-                        if (stAnn2 != null && stAnn2.HasAny)
-                            AnnotationRenderer.DrawOnGraphics(g, stAnn2, 0, card.YTopPts, 0, 0, outW2 / vw, outH2 / sliceH, -1);
+                        PageEditState stAnn2;
+                        lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn2); }
+                        var ann2 = stAnn2 != null ? stAnn2.Annotations : null;
+                        if (ann2 != null && ann2.HasAny)
+                            AnnotationRenderer.DrawOnGraphics(g, ann2, 0, card.YTopPts, 0, 0, outW2 / vw, outH2 / sliceH, -1);
                     }
                     return ApplyCropToThumb(outBmp2, vw, sliceH, card.Crop);
                 }
@@ -5120,7 +5232,12 @@ namespace PdfSplitApp
 
         private Bitmap DrawAnnotationsAndCrop(Bitmap full, int pno, double vw, double vh, GridCardModel card)
         {
-            var ann = (pno >= 0 && pno < _loadedPages.Count) ? GetOrCreateState(pno).Annotations : null;
+            PageEditState pageSt = null;
+            if (pno >= 0 && pno < _loadedPages.Count)
+            {
+                lock (_pageStates) { _pageStates.TryGetValue(pno, out pageSt); }
+            }
+            var ann = pageSt != null ? pageSt.Annotations : null;
             if (ann != null && ann.HasAny)
             {
                 double sx = full.Width / vw;
@@ -5593,11 +5710,23 @@ namespace PdfSplitApp
             }
 
             string docTitle = string.IsNullOrEmpty(_inputPdfPath) ? "Document" : Path.GetFileName(_inputPdfPath);
-            using (var dlg = new PrintDialogForm(items, activeIdx, docTitle,
-                (card, widthPx) => RenderSliceBitmapForPrint(card, widthPx),
-                (card, widthPx, darkness, gray, allowRawDib, slot) => PrepareSliceForPrint(card, widthPx, darkness, gray, allowRawDib, slot)))
+            _pauseBgPrefetch = true;
+            try
             {
-                dlg.ShowDialog(this);
+                using (var dlg = new PrintDialogForm(items, activeIdx, docTitle,
+                    (card, widthPx) => RenderSliceBitmapForPrint(card, widthPx),
+                    (card, widthPx, darkness, gray, allowRawDib, slot) => PrepareSliceForPrint(card, widthPx, darkness, gray, allowRawDib, slot)))
+                {
+                    dlg.ShowDialog(this);
+                }
+            }
+            finally
+            {
+                _pauseBgPrefetch = false;
+                if (_gridMode)
+                {
+                    lock (_thumbLock) { EnsureThumbWorkerLocked(Volatile.Read(ref _thumbGen)); }
+                }
             }
         }
 
