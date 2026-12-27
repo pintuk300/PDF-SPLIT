@@ -700,6 +700,7 @@ namespace PdfSplitApp
         private readonly Button _btnCompLossless;
         private readonly Button _btnCompLight;
         private readonly Button _btnCompBalanced;
+        private readonly Button _btnCompMedium;
         private readonly Button _btnCompSmallest;
         private readonly Button _btnCompCustom;
         private PdfSizeAnalysis _sizeAnalysis;
@@ -961,23 +962,27 @@ namespace PdfSplitApp
             _btnCompLossless = MakeCompPill("Lossless: —", Color.FromArgb(236, 253, 245), Color.FromArgb(4, 120, 87), Color.FromArgb(16, 185, 129));
             _btnCompLossless.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Lossless, "_lossless", 0);
 
-            _btnCompLight = MakeCompPill("Light: —", Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216), Color.FromArgb(147, 197, 253));
-            _btnCompLight.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Light, "_light", 8);
+            _btnCompLight = MakeCompPill("Low: —", Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216), Color.FromArgb(147, 197, 253));
+            _btnCompLight.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Light, "_low", 18);
 
             _btnCompBalanced = MakeCompPill("Balanced: —", Color.FromArgb(255, 251, 235), Color.FromArgb(146, 64, 14), Color.FromArgb(245, 158, 11));
-            _btnCompBalanced.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Balanced, "_balanced", 20);
+            _btnCompBalanced.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Balanced, "_balanced", 40);
 
-            _btnCompSmallest = MakeCompPill("Smallest: —", Color.FromArgb(254, 242, 242), Color.FromArgb(185, 28, 28), Color.FromArgb(248, 113, 113));
-            _btnCompSmallest.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Smallest, "_small", 40);
+            _btnCompMedium = MakeCompPill("Medium: —", Color.FromArgb(255, 247, 237), Color.FromArgb(194, 65, 12), Color.FromArgb(251, 146, 60));
+            _btnCompMedium.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Medium, "_medium", 60);
+
+            _btnCompSmallest = MakeCompPill("High: —", Color.FromArgb(254, 242, 242), Color.FromArgb(185, 28, 28), Color.FromArgb(248, 113, 113));
+            _btnCompSmallest.Click += (s, e) => PromptSaveCompressed(PdfCompressPreset.Smallest, "_high", 80);
 
             _btnCompCustom = MakeCompPill("Target KB/MB", Color.White, Color.FromArgb(51, 65, 85), Color.FromArgb(148, 163, 184));
             _btnCompCustom.Click += (s, e) => PromptSaveToTargetSize();
-            _toolTip.SetToolTip(_btnCompCustom, "Set exact target size (e.g. 500 KB or 2 MB) for portal uploads — auto-picks highest quality!");
+            _toolTip.SetToolTip(_btnCompCustom, "Set exact target size (e.g. 500 KB or 2 MB) for portal uploads — auto-tunes DCT/JPX/Flate + bloated vector pages!");
 
             _compressFlow.Controls.Add(_lblCompOrig);
             _compressFlow.Controls.Add(_btnCompLossless);
             _compressFlow.Controls.Add(_btnCompLight);
             _compressFlow.Controls.Add(_btnCompBalanced);
+            _compressFlow.Controls.Add(_btnCompMedium);
             _compressFlow.Controls.Add(_btnCompSmallest);
             _compressFlow.Controls.Add(_btnCompCustom);
             _compressBar.Controls.Add(_compressFlow);
@@ -6570,8 +6575,8 @@ namespace PdfSplitApp
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Height = 23,
-                MinimumSize = new Size(80, 23),
-                Padding = new Padding(7, 0, 7, 0),
+                MinimumSize = new Size(64, 23),
+                Padding = new Padding(6, 0, 6, 0),
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
                 Font = new Font("Segoe UI", 8.0f, FontStyle.Bold),
@@ -6579,7 +6584,7 @@ namespace PdfSplitApp
                 ForeColor = fg,
                 UseVisualStyleBackColor = false,
                 TabStop = false,
-                Margin = new Padding(0, 1, 6, 0)
+                Margin = new Padding(0, 1, 5, 0)
             };
             b.FlatAppearance.BorderColor = border;
             b.FlatAppearance.BorderSize = 1;
@@ -6603,6 +6608,7 @@ namespace PdfSplitApp
             _btnCompLossless.Enabled = false;
             _btnCompLight.Enabled = false;
             _btnCompBalanced.Enabled = false;
+            _btnCompMedium.Enabled = false;
             _btnCompSmallest.Enabled = false;
             _btnCompCustom.Enabled = false;
 
@@ -6670,35 +6676,97 @@ namespace PdfSplitApp
                 : Math.Max(1, a.OriginalBytes / 1024L).ToString(CultureInfo.InvariantCulture) + " KB";
 
             _lblCompOrig.Text = string.Format("Original: {0}   |", origStr);
-            _toolTip.SetToolTip(_lblCompOrig, string.Format("Original: {0}  •  {1} image{2}  •  {3} duplicate / {4} raw streams",
-                origStr, a.ImageCount, a.ImageCount == 1 ? "" : "s", a.DuplicateStreams, a.UncompressedStreams));
+            _toolTip.SetToolTip(_lblCompOrig, string.Format("Original: {0}  •  {1} image{2} (JPEG:{3}, JP2:{4}, Flate:{5})  •  {6} dense vector pg  •  {7} dup / {8} raw",
+                origStr, a.ImageCount, a.ImageCount == 1 ? "" : "s", a.JpegCount, a.JpxCount, a.FlateImageCount,
+                a.BloatedVectorPages, a.DuplicateStreams, a.UncompressedStreams));
 
             int pLoss = a.OriginalBytes > 0 ? Math.Max(0, (int)Math.Round((a.OriginalBytes - a.LosslessMinBytes) * 100.0 / a.OriginalBytes)) : 0;
-            int pLight = a.OriginalBytes > 0 ? Math.Max(0, (int)Math.Round((a.OriginalBytes - a.LightBytes) * 100.0 / a.OriginalBytes)) : 0;
-            int pBal = a.OriginalBytes > 0 ? Math.Max(0, (int)Math.Round((a.OriginalBytes - a.BalancedBytes) * 100.0 / a.OriginalBytes)) : 0;
-            int pSmall = a.OriginalBytes > 0 ? Math.Max(0, (int)Math.Round((a.OriginalBytes - a.SmallestBytes) * 100.0 / a.OriginalBytes)) : 0;
 
             _btnCompLossless.Text = pLoss > 0
                 ? string.Format("✓ Lossless: {0} (−{1}%)", FormatBytesSmart(a.LosslessMinBytes), pLoss)
-                : string.Format("✓ Lossless: {0} (0% loss)", FormatBytesSmart(a.LosslessMinBytes));
+                : string.Format("✓ Lossless: {0}", FormatBytesSmart(a.LosslessMinBytes));
             _toolTip.SetToolTip(_btnCompLossless, string.Format("Save Lossless Minimum ({0} → {1}) — 0% quality loss, 0 pixels removed!", origShort, FormatBytesSmart(a.LosslessMinBytes)));
             _btnCompLossless.Enabled = true;
 
-            bool canShrink = (a.SmallestBytes + 12 * 1024 < a.LosslessMinBytes);
-            _btnCompLight.Text = string.Format("Light: {0} (−{1}%)", FormatBytesSmart(a.LightBytes), pLight);
-            _toolTip.SetToolTip(_btnCompLight, string.Format("Original: {0} → ~{1}  •  ~8% quality loss · Keeps 100% original pixels (Best visual quality!)", origStr, FormatBytesSmart(a.LightBytes)));
+            bool canShrink = a.CanCompressLossy;
+            _btnCompLight.Text = string.Format("Low: ~{0} (10–25%)", FormatBytesSmart(a.LightBytes));
+            _toolTip.SetToolTip(_btnCompLight, string.Format("Original: {0} → target ~{1} (10%–25% smaller)\nRe-encodes JPEG, JP2/JPX & Flate images cleanly (keeps crisp vectors when possible).", origStr, FormatBytesSmart(a.LightBytes)));
             _btnCompLight.Enabled = canShrink;
 
-            _btnCompBalanced.Text = string.Format("Balanced: {0} (−{1}%)", FormatBytesSmart(a.BalancedBytes), pBal);
-            _toolTip.SetToolTip(_btnCompBalanced, string.Format("Original: {0} → ~{1}  •  ~20% quality loss · Print ready (Recommended)", origStr, FormatBytesSmart(a.BalancedBytes)));
+            _btnCompBalanced.Text = string.Format("Balanced: ~{0} (30–50%)", FormatBytesSmart(a.BalancedBytes));
+            _toolTip.SetToolTip(_btnCompBalanced, string.Format("Original: {0} → target ~{1} (30%–50% smaller)\nPrint-ready adaptive compression (even on already-compressed PDFs!).", origStr, FormatBytesSmart(a.BalancedBytes)));
             _btnCompBalanced.Enabled = canShrink;
 
-            _btnCompSmallest.Text = string.Format("Smallest: {0} (−{1}%)", FormatBytesSmart(a.SmallestBytes), pSmall);
-            _toolTip.SetToolTip(_btnCompSmallest, string.Format("Original: {0} → ~{1}  •  ~40% quality loss · Portal / WhatsApp tiny upload", origStr, FormatBytesSmart(a.SmallestBytes)));
+            _btnCompMedium.Text = string.Format("Medium: ~{0} (50–70%)", FormatBytesSmart(a.MediumBytes));
+            _toolTip.SetToolTip(_btnCompMedium, string.Format("Original: {0} → target ~{1} (50%–70% smaller)\nStrong compression on images & heavy vector pages — crisp & readable!", origStr, FormatBytesSmart(a.MediumBytes)));
+            _btnCompMedium.Enabled = canShrink;
+
+            _btnCompSmallest.Text = string.Format("High: ~{0} (75–85%)", FormatBytesSmart(a.SmallestBytes));
+            _toolTip.SetToolTip(_btnCompSmallest, string.Format("Original: {0} → target ~{1} (75%–85% smaller)\nMaximum shrink (iLovePDF Extreme style) for tiny portal/WhatsApp uploads!", origStr, FormatBytesSmart(a.SmallestBytes)));
             _btnCompSmallest.Enabled = canShrink;
 
-            _btnCompCustom.Enabled = canShrink;
+            _btnCompCustom.Enabled = HasAnyPages;
             _compressBar.Visible = true;
+        }
+
+        private Func<int, int, int, long, byte[]> BuildWinrtPageRasterizer(Dictionary<int, PdfDocument> docSnapshot)
+        {
+            return (docId, localPageIdx, widthPx, jpgQ) =>
+            {
+                PdfDocument wdoc;
+                if (docSnapshot == null || !docSnapshot.TryGetValue(docId, out wdoc) || wdoc == null)
+                    return null;
+                byte[] bmpBytes = null;
+                int ilen = 0;
+                lock (_winrtLock)
+                {
+                    if ((uint)localPageIdx >= wdoc.PageCount) return null;
+                    using (var page = wdoc.GetPage((uint)localPageIdx))
+                    {
+                        var sz = page.Size;
+                        if (sz.Width <= 0 || sz.Height <= 0) return null;
+                        uint dw = (uint)Math.Max(200, Math.Min(2200, widthPx));
+                        uint dh = (uint)Math.Max(200, (int)Math.Round(dw * (sz.Height / sz.Width)));
+                        using (var ras = new InMemoryRandomAccessStream())
+                        {
+                            var opts = new PdfPageRenderOptions
+                            {
+                                DestinationWidth = dw,
+                                DestinationHeight = dh,
+                                BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.BmpEncoderId,
+                                BackgroundColor = Windows.UI.ColorHelper.FromArgb(255, 255, 255, 255)
+                            };
+                            WinRtSync.Await(page.RenderToStreamAsync(ras, opts));
+                            ulong len = ras.Size;
+                            if (len == 0 || len > 256UL * 1024 * 1024) return null;
+                            ilen = (int)len;
+                            ras.Seek(0);
+                            using (var dr = new DataReader(ras))
+                            {
+                                WinRtSync.Await(dr.LoadAsync((uint)ilen));
+                                bmpBytes = new byte[ilen];
+                                dr.ReadBytes(bmpBytes);
+                            }
+                        }
+                    }
+                }
+                using (Bitmap bmp = DecodeRawBmpToBitmap(bmpBytes, ilen, true))
+                {
+                    if (bmp == null) return null;
+                    return EncodeBitmapAsJpeg(bmp, jpgQ);
+                }
+            };
+        }
+
+        private Dictionary<int, PdfDocument> SnapshotWinrtDocs()
+        {
+            var snap = new Dictionary<int, PdfDocument>();
+            foreach (var kv in _sourceDocs)
+            {
+                if (!kv.Value.IsImage && kv.Value.WinrtDoc != null)
+                    snap[kv.Key] = kv.Value.WinrtDoc;
+            }
+            return snap;
         }
 
         private void PromptSaveToTargetSize()
@@ -6838,7 +6906,10 @@ namespace PdfSplitApp
             }
             var orderCopy = new List<PageSliceKey>(_customOrder);
             long orig = _sizeAnalysis != null ? _sizeAnalysis.OriginalBytes : 0;
+            var docSnap = SnapshotWinrtDocs();
+            var rasterizer = BuildWinrtPageRasterizer(docSnap);
             _processing = true;
+            _pauseBgPrefetch = true;
             Cursor = Cursors.WaitCursor;
             SetStatus("Compressing to target " + FormatBytesSmart(targetBytes) + "...", Color.FromArgb(29, 78, 216));
             UpdateUiState();
@@ -6849,7 +6920,7 @@ namespace PdfSplitApp
                 try
                 {
                     int q, md;
-                    PdfLosslessSplitter.BuildMultiSourcePdfToTargetSize(srcInputs, pageSpecs, orderCopy, outPath, targetBytes, (cur, tot) =>
+                    PdfLosslessSplitter.BuildMultiSourcePdfToTargetSize(srcInputs, pageSpecs, orderCopy, outPath, targetBytes, rasterizer, (cur, tot) =>
                     {
                         if (!IsDisposed)
                         {
@@ -6867,6 +6938,7 @@ namespace PdfSplitApp
                         BeginInvoke((Action)(() =>
                         {
                             _processing = false;
+                            _pauseBgPrefetch = false;
                             Cursor = Cursors.Default;
                             _btnSaveAs.FlashSaved(false);
                             UpdateUiState();
@@ -6885,6 +6957,7 @@ namespace PdfSplitApp
                         BeginInvoke((Action)(() =>
                         {
                             _processing = false;
+                            _pauseBgPrefetch = false;
                             Cursor = Cursors.Default;
                             UpdateUiState();
                             SetStatus("Compression failed!", Color.FromArgb(185, 28, 28));
@@ -6906,7 +6979,10 @@ namespace PdfSplitApp
             {
                 Title = preset == PdfCompressPreset.Lossless
                     ? "Save Lossless Minimum PDF (0% Quality Loss)"
-                    : string.Format("Save Optimized PDF (~{0}% Quality Loss)", estLossPct),
+                    : (preset == PdfCompressPreset.Light ? "Save Low Compressed PDF (Target 10–25% Smaller)"
+                    : (preset == PdfCompressPreset.Balanced ? "Save Balanced Compressed PDF (Target 30–50% Smaller)"
+                    : (preset == PdfCompressPreset.Medium ? "Save Medium Compressed PDF (Target 50–70% Smaller)"
+                    : "Save High Compressed PDF (Target 75–85% Smaller)"))),
                 Filter = "PDF Files (*.pdf)|*.pdf",
                 InitialDirectory = dir,
                 FileName = baseName + suffix + ".pdf"
@@ -7339,10 +7415,15 @@ namespace PdfSplitApp
 
             var orderCopy = new List<PageSliceKey>(_customOrder);
             long savedVersion = _editVersion;
+            bool isAdaptiveLossy = (compressPreset == PdfCompressPreset.Light || compressPreset == PdfCompressPreset.Balanced ||
+                                    compressPreset == PdfCompressPreset.Medium || compressPreset == PdfCompressPreset.Smallest);
+            var docSnap = isAdaptiveLossy ? SnapshotWinrtDocs() : null;
+            var rasterizer = isAdaptiveLossy ? BuildWinrtPageRasterizer(docSnap) : null;
             _processing = true;
+            if (isAdaptiveLossy) _pauseBgPrefetch = true;
             if (silentMode) _btnSave.SetSaving();
             else Cursor = Cursors.WaitCursor;
-            SetStatus(silentMode ? "Saving..." : "Saving PDF...", Color.FromArgb(29, 78, 216));
+            SetStatus(silentMode ? "Saving..." : (isAdaptiveLossy ? "Compressing PDF..." : "Saving PDF..."), Color.FromArgb(29, 78, 216));
             UpdateUiState();
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -7350,7 +7431,9 @@ namespace PdfSplitApp
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    int outPages = PdfLosslessSplitter.BuildMultiSourcePdf(srcInputs, pageSpecs, orderCopy, outPath, (cur, tot) =>
+                    int outPages;
+                    int achQ = 100, achMd = 0, achVec = 0;
+                    Action<int, int> prog = (cur, tot) =>
                     {
                         if (!IsDisposed && !silentMode)
                         {
@@ -7360,10 +7443,20 @@ namespace PdfSplitApp
                                     SetStatus(string.Format(compressPreset != PdfCompressPreset.None ? "Optimizing {0}/{1}..." : "Saving {0}/{1}...", cur, tot), Color.FromArgb(29, 78, 216));
                             }));
                         }
-                    }, compressPreset);
+                    };
+                    if (isAdaptiveLossy)
+                    {
+                        outPages = PdfLosslessSplitter.BuildMultiSourcePdfAdaptivePreset(
+                            srcInputs, pageSpecs, orderCopy, outPath, compressPreset, rasterizer, prog,
+                            out achQ, out achMd, out achVec);
+                    }
+                    else
+                    {
+                        outPages = PdfLosslessSplitter.BuildMultiSourcePdf(srcInputs, pageSpecs, orderCopy, outPath, prog, compressPreset);
+                    }
                     sw.Stop();
                     if (!IsDisposed)
-                        BeginInvoke((Action)(() => OnSplitSuccess(outPath, outPages, sw.ElapsedMilliseconds, silentMode, savedVersion, compressPreset, estLossPct)));
+                        BeginInvoke((Action)(() => OnSplitSuccess(outPath, outPages, sw.ElapsedMilliseconds, silentMode, savedVersion, compressPreset, achQ, achMd, achVec)));
                 }
                 catch (Exception ex)
                 {
@@ -7372,6 +7465,7 @@ namespace PdfSplitApp
                         BeginInvoke((Action)(() =>
                         {
                             _processing = false;
+                            _pauseBgPrefetch = false;
                             if (silentMode) _btnSave.FlashError();
                             else Cursor = Cursors.Default;
                             SetStatus("Save failed!", Color.FromArgb(185, 28, 28));
@@ -7411,9 +7505,10 @@ namespace PdfSplitApp
             }
         }
 
-        private void OnSplitSuccess(string outPath, int outPages, long elapsedMs, bool silentMode, long savedVersion, PdfCompressPreset compressPreset, int estLossPct)
+        private void OnSplitSuccess(string outPath, int outPages, long elapsedMs, bool silentMode, long savedVersion, PdfCompressPreset compressPreset, int achQ, int achMd, int achVec)
         {
             _processing = false;
+            _pauseBgPrefetch = false;
             if (!silentMode) Cursor = Cursors.Default;
 
             long fileSize = 0;
@@ -7435,11 +7530,13 @@ namespace PdfSplitApp
             {
                 long orig = (_sizeAnalysis != null && _sizeAnalysis.OriginalBytes > 0) ? _sizeAnalysis.OriginalBytes : fileSize;
                 int savedPct = orig > 0 ? Math.Max(0, (int)Math.Round((orig - fileSize) * 100.0 / orig)) : 0;
-                string lossNote = compressPreset == PdfCompressPreset.Lossless ? "0% quality loss" : ("~" + estLossPct + "% quality loss");
+                string detail = compressPreset == PdfCompressPreset.Lossless
+                    ? "0% quality loss"
+                    : (achQ >= 100 ? "Lossless" : ("Q" + achQ + (achMd > 0 ? (" · " + achMd + "px") : " · orig px") + (achVec > 0 ? " · vec→img" : "")));
                 _btnSaveAs.FlashSaved(false);
                 UpdateUiState();
                 SetStatus(string.Format("Saved {0}: {1} (was {2}, −{3}% saved · {4}) • {5} ms",
-                    Path.GetFileName(outPath), sizeStr, FormatBytesSmart(orig), savedPct, lossNote, elapsedMs),
+                    Path.GetFileName(outPath), sizeStr, FormatBytesSmart(orig), savedPct, detail, elapsedMs),
                     Color.FromArgb(21, 128, 61));
                 return;
             }

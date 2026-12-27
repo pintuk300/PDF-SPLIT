@@ -16,9 +16,10 @@ namespace PdfSplitApp
     {
         None,
         Lossless,
-        Light,
-        Balanced,
-        Smallest
+        Light,     // Low: 10-25%
+        Balanced,  // Balanced: 30-50%
+        Medium,    // Medium: 50-70%
+        Smallest   // High: 75-85%
     }
 
     public sealed class PdfSizeAnalysis
@@ -27,14 +28,20 @@ namespace PdfSplitApp
         public long LosslessMinBytes;
         public long LightBytes;
         public long BalancedBytes;
+        public long MediumBytes;
         public long SmallestBytes;
         public int ImageCount;
         public int JpegCount;
+        public int JpxCount;
+        public int FlateImageCount;
+        public int BloatedVectorPages;
         public int DuplicateStreams;
         public int UncompressedStreams;
-        public int EstimatedLightLossPct = 8;
-        public int EstimatedBalancedLossPct = 20;
-        public int EstimatedSmallestLossPct = 40;
+        public int EstimatedLightLossPct = 18;
+        public int EstimatedBalancedLossPct = 40;
+        public int EstimatedMediumLossPct = 60;
+        public int EstimatedSmallestLossPct = 80;
+        public bool CanCompressLossy;
         public long SavedLosslessBytes { get { return Math.Max(0, OriginalBytes - LosslessMinBytes); } }
         public bool AlreadyLosslessOptimal { get { return SavedLosslessBytes < 16 * 1024; } }
     }
@@ -43,7 +50,13 @@ namespace PdfSplitApp
     {
         public long JpegQuality = 72L;
         public int MaxImageDim = 2200;
-        public bool AutoGrayscale = true;
+        public bool AutoGrayscale = false;
+        public int VectorRasterMode = 0; // 0 = keep vectors, 1 = rasterize >=32KB content streams, 2 = rasterize >=4KB
+        public int VectorWidthPx = 1120;
+        public long VectorJpegQuality = 64L;
+        public Func<int, int, int, long, byte[]> PageRasterizer = null; // (docId, localPageIdx, widthPx, jpgQ) -> JPEG bytes
+        internal Dictionary<string, byte[]> DecodedImageCache = null; // (docKey:objId) -> cached Q92 JPEG intermediate
+        internal Dictionary<string, byte[]> RasterPageCache = null;   // (docId:localPage) -> cached 1360px Q92 JPEG
     }
 
     public sealed class PdfPageInfo
@@ -2160,12 +2173,27 @@ namespace PdfSplitApp
                                 if (sub != null && sub.Name == "Image")
                                 {
                                     res.ImageCount++;
-                                    if (flt != null && flt.Name == "DCTDecode")
+                                    string fltName = flt != null ? flt.Name : "";
+                                    if (fltName == "" && reader.Resolve(stm.Dict.Get("Filter")) is PdfArray)
+                                    {
+                                        var fa = (PdfArray)reader.Resolve(stm.Dict.Get("Filter"));
+                                        if (fa.Count == 1 && reader.Resolve(fa[0]) is PdfName)
+                                            fltName = ((PdfName)reader.Resolve(fa[0])).Name;
+                                    }
+                                    if (fltName == "DCTDecode")
                                     {
                                         res.JpegCount++;
                                         totalJpegBytes += stm.RawData.Length;
                                         if (stm.RawData.Length > 20 * 1024 && !IsCmykOrMaskedImage(stm.Dict, reader))
                                             sampleJpegs.Add(stm.RawData);
+                                    }
+                                    else if (fltName == "JPXDecode")
+                                    {
+                                        res.JpxCount++;
+                                    }
+                                    else if (fltName == "FlateDecode" && stm.RawData.Length > 16 * 1024)
+                                    {
+                                        res.FlateImageCount++;
                                     }
                                 }
                                 // Check uncompressed stream savings (lossless Flate)
@@ -2184,6 +2212,8 @@ namespace PdfSplitApp
                             if (pg.InheritedResources != null) walk(pg.InheritedResources);
                             if (pg.Dict.ContainsKey("Contents")) walk(pg.Dict.Get("Contents"));
                             if (pg.Dict.ContainsKey("Group")) walk(pg.Dict.Get("Group"));
+                            if (GetPageContentStreamBytes(reader, pg) >= 32 * 1024)
+                                res.BloatedVectorPages++;
                         }
 
                         // Include orphan / incremental-save garbage delta
@@ -2201,46 +2231,149 @@ namespace PdfSplitApp
                 losslessSave = 0;
             res.OriginalBytes = Math.Max(1, totalOrig);
             res.LosslessMinBytes = Math.Max(1024, totalOrig - losslessSave);
+            res.CanCompressLossy = (res.OriginalBytes > 16 * 1024 && pages.Count > 0);
 
-            // Real sample-based JPEG preset estimates (samples up to 3 largest JPEGs — ~150ms!)
-            if (sampleJpegs.Count > 0 && totalJpegBytes > 0)
+            // Adaptive target-band estimates matching the 4 lossy presets (handles DCT + JPX + Flate + bloated vectors + re-compressed PDFs!):
+            // Low: ~18% (10-25%), Balanced: ~40% (30-50%), Medium: ~60% (50-70%), High: ~80% (75-85%).
+            long refBase = res.LosslessMinBytes;
+            if (res.CanCompressLossy)
             {
-                sampleJpegs.Sort((a, b) => b.Length.CompareTo(a.Length));
-                int take = Math.Min(3, sampleJpegs.Count);
-                long sampOrig = 0, sampLight = 0, sampBal = 0, sampSmall = 0;
-                for (int i = 0; i < take; i++)
-                {
-                    byte[] raw = sampleJpegs[i];
-                    sampOrig += raw.Length;
-                    sampLight += EstimateReencodeJpegSize(raw, PdfCompressPreset.Light);
-                    sampBal += EstimateReencodeJpegSize(raw, PdfCompressPreset.Balanced);
-                    sampSmall += EstimateReencodeJpegSize(raw, PdfCompressPreset.Smallest);
-                }
-                if (sampOrig > 0)
-                {
-                    double rL = Math.Min(1.0, sampLight / (double)sampOrig);
-                    double rB = Math.Min(rL, sampBal / (double)sampOrig);
-                    double rS = Math.Min(rB, sampSmall / (double)sampOrig);
-                    long nonJpeg = Math.Max(0, res.LosslessMinBytes - totalJpegBytes);
-                    res.LightBytes = Math.Max(1024, Math.Min(res.LosslessMinBytes, nonJpeg + (long)Math.Round(totalJpegBytes * rL)));
-                    res.BalancedBytes = Math.Max(1024, Math.Min(res.LightBytes, nonJpeg + (long)Math.Round(totalJpegBytes * rB)));
-                    res.SmallestBytes = Math.Max(1024, Math.Min(res.BalancedBytes, nonJpeg + (long)Math.Round(totalJpegBytes * rS)));
-                }
-                else
-                {
-                    res.LightBytes = res.LosslessMinBytes;
-                    res.BalancedBytes = res.LosslessMinBytes;
-                    res.SmallestBytes = res.LosslessMinBytes;
-                }
+                res.LightBytes = Math.Max(1024, (long)Math.Round(refBase * 0.82));
+                res.BalancedBytes = Math.Max(1024, (long)Math.Round(refBase * 0.60));
+                res.MediumBytes = Math.Max(1024, (long)Math.Round(refBase * 0.40));
+                res.SmallestBytes = Math.Max(1024, (long)Math.Round(refBase * 0.20));
             }
             else
             {
                 res.LightBytes = res.LosslessMinBytes;
                 res.BalancedBytes = res.LosslessMinBytes;
+                res.MediumBytes = res.LosslessMinBytes;
                 res.SmallestBytes = res.LosslessMinBytes;
             }
 
             return res;
+        }
+
+        private static long GetPageContentStreamBytes(PdfDocumentReader reader, PdfPageInfo pg)
+        {
+            if (reader == null || pg == null || !pg.Dict.ContainsKey("Contents")) return 0;
+            PdfVal cv = reader.Resolve(pg.Dict.Get("Contents"));
+            if (cv is PdfStream) return ((PdfStream)cv).RawData.Length;
+            if (cv is PdfArray)
+            {
+                long sum = 0;
+                var arr = (PdfArray)cv;
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    var s = reader.Resolve(arr[i]) as PdfStream;
+                    if (s != null) sum += s.RawData.Length;
+                }
+                return sum;
+            }
+            return 0;
+        }
+
+        private static string GetSingleFilterName(PdfDocumentReader reader, PdfDict d)
+        {
+            if (d == null) return "";
+            PdfVal flt = reader != null ? reader.Resolve(d.Get("Filter")) : d.Get("Filter");
+            if (flt is PdfName) return ((PdfName)flt).Name;
+            if (flt is PdfArray)
+            {
+                var fa = (PdfArray)flt;
+                if (fa.Count == 1)
+                {
+                    var fn = (reader != null ? reader.Resolve(fa[0]) : fa[0]) as PdfName;
+                    return fn != null ? fn.Name : "";
+                }
+            }
+            return "";
+        }
+
+        private static bool IsSafeOpaqueCompressibleImage(PdfDict d, PdfDocumentReader reader, string fltName)
+        {
+            if (d == null) return false;
+            if (d.ContainsKey("SMask") || d.ContainsKey("Mask") || d.ContainsKey("Decode")) return false;
+            if (IsCmykOrMaskedImage(d, reader)) return false;
+            var cs = reader != null ? reader.Resolve(d.Get("ColorSpace")) : d.Get("ColorSpace");
+            if (cs is PdfArray) return false; // Never lossy-compress /Indexed or /ICCBased palette arrays!
+            if (fltName == "DCTDecode") return true;
+            if (fltName == "JPXDecode" || fltName == "FlateDecode")
+            {
+                var csName = cs as PdfName;
+                if (csName == null) return false;
+                if (csName.Name != "DeviceRGB" && csName.Name != "DeviceGray") return false;
+                var bpc = (reader != null ? reader.Resolve(d.Get("BitsPerComponent")) : d.Get("BitsPerComponent")) as PdfNum;
+                if (bpc != null && (int)Math.Round(bpc.Value) != 8) return false;
+                return true;
+            }
+            return false;
+        }
+
+        private static byte[] DecodeImageStreamToInterimJpeg(PdfStream src, PdfDocumentReader reader, string fltName)
+        {
+            if (fltName == "JPXDecode")
+            {
+                FastJpxDecoder.DecodedImage img;
+                if (!FastJpxDecoder.TryDecode(src.RawData, out img)) return null;
+                if (img.Components == 3)
+                    return EncodeRgb24AsJpeg(img.Pixels, img.Width, img.Height, 92L);
+                if (img.Components == 1)
+                    return EncodeGray8AsJpeg(img.Pixels, img.Width, img.Height, 92L);
+                return null;
+            }
+            if (fltName == "FlateDecode")
+            {
+                var wVal = (reader != null ? reader.Resolve(src.Dict.Get("Width")) : src.Dict.Get("Width")) as PdfNum;
+                var hVal = (reader != null ? reader.Resolve(src.Dict.Get("Height")) : src.Dict.Get("Height")) as PdfNum;
+                var csName = (reader != null ? reader.Resolve(src.Dict.Get("ColorSpace")) : src.Dict.Get("ColorSpace")) as PdfName;
+                if (wVal == null || hVal == null || csName == null) return null;
+                int w = (int)Math.Round(wVal.Value);
+                int h = (int)Math.Round(hVal.Value);
+                if (w <= 0 || h <= 0 || (long)w * h > 32L * 1024L * 1024L) return null;
+                byte[] raw;
+                try { raw = reader.DecodeStream(src); } catch { return null; }
+                if (csName.Name == "DeviceRGB" && raw.Length >= w * h * 3)
+                    return EncodeRgb24AsJpeg(raw, w, h, 92L);
+                if (csName.Name == "DeviceGray" && raw.Length >= w * h)
+                    return EncodeGray8AsJpeg(raw, w, h, 92L);
+            }
+            return null;
+        }
+
+        private static byte[] EncodeGray8AsJpeg(byte[] gray, int w, int h, long quality)
+        {
+            var codec = GetJpegCodec();
+            if (codec == null) return null;
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            {
+                var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int rowBytes = w * 3;
+                    int stride = bd.Stride;
+                    byte[] row = new byte[rowBytes];
+                    for (int y = 0; y < h; y++)
+                    {
+                        int sp = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            byte v = gray[sp + x];
+                            int dp = x * 3;
+                            row[dp] = v; row[dp + 1] = v; row[dp + 2] = v;
+                        }
+                        Marshal.Copy(row, 0, new IntPtr(bd.Scan0.ToInt64() + (long)y * stride), rowBytes);
+                    }
+                }
+                finally { bmp.UnlockBits(bd); }
+                using (var ep = new EncoderParameters(1))
+                using (var ms = new MemoryStream())
+                {
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                    bmp.Save(ms, codec, ep);
+                    return ms.ToArray();
+                }
+            }
         }
 
         private static bool IsCmykOrMaskedImage(PdfDict d, PdfDocumentReader reader)
@@ -2261,7 +2394,7 @@ namespace PdfSplitApp
 
         internal static byte[] ReencodeJpegForPreset(byte[] raw, PdfCompressPreset preset)
         {
-            if (preset != PdfCompressPreset.Light && preset != PdfCompressPreset.Balanced && preset != PdfCompressPreset.Smallest)
+            if (preset != PdfCompressPreset.Light && preset != PdfCompressPreset.Balanced && preset != PdfCompressPreset.Medium && preset != PdfCompressPreset.Smallest)
                 return null;
             int outW, outH;
             return ReencodeJpegForPreset(raw, preset, out outW, out outH);
@@ -2269,15 +2402,24 @@ namespace PdfSplitApp
 
         internal static byte[] ReencodeJpegForPreset(byte[] raw, PdfCompressPreset preset, out int outW, out int outH)
         {
-            long quality = preset == PdfCompressPreset.Light ? 82L : (preset == PdfCompressPreset.Balanced ? 68L : 50L);
-            int maxDim = preset == PdfCompressPreset.Light ? 0 : (preset == PdfCompressPreset.Balanced ? 2000 : 1400);
+            long quality = preset == PdfCompressPreset.Light ? 82L
+                : (preset == PdfCompressPreset.Balanced ? 68L
+                : (preset == PdfCompressPreset.Medium ? 54L : 40L));
+            int maxDim = preset == PdfCompressPreset.Light ? 0
+                : (preset == PdfCompressPreset.Balanced ? 1400
+                : (preset == PdfCompressPreset.Medium ? 1100 : 880));
             return ReencodeJpegCustom(raw, quality, maxDim, out outW, out outH);
         }
 
         internal static byte[] ReencodeJpegCustom(byte[] raw, long quality, int maxDim, out int outW, out int outH)
         {
+            return ReencodeJpegCustomWithLimit(raw, quality, maxDim, raw != null ? raw.Length - 64 : 0, out outW, out outH);
+        }
+
+        internal static byte[] ReencodeJpegCustomWithLimit(byte[] raw, long quality, int maxDim, int maxAllowedBytes, out int outW, out int outH)
+        {
             outW = 0; outH = 0;
-            quality = Math.Max(20L, Math.Min(95L, quality));
+            quality = Math.Max(14L, Math.Min(95L, quality));
             try
             {
                 using (var ms = new MemoryStream(raw))
@@ -2297,13 +2439,12 @@ namespace PdfSplitApp
                     {
                         using (var g = Graphics.FromImage(dst))
                         {
+                            g.Clear(Color.White);
                             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                             g.DrawImage(srcImg, 0, 0, nw, nh);
                         }
-                        ImageCodecInfo jpgEnc = null;
-                        foreach (var c in ImageCodecInfo.GetImageEncoders())
-                            if (c.FormatID == ImageFormat.Jpeg.Guid) { jpgEnc = c; break; }
+                        var jpgEnc = GetJpegCodec();
                         using (var outMs = new MemoryStream())
                         {
                             if (jpgEnc != null)
@@ -2319,12 +2460,172 @@ namespace PdfSplitApp
                                 dst.Save(outMs, ImageFormat.Jpeg);
                             }
                             byte[] result = outMs.ToArray();
-                            return result.Length + 512 < raw.Length ? result : null;
+                            return (maxAllowedBytes <= 0 || result.Length < maxAllowedBytes) ? result : null;
                         }
                     }
                 }
             }
             catch { return null; }
+        }
+
+        private sealed class LadderRung
+        {
+            public long ImgQ;
+            public int ImgMaxDim;
+            public int VecMode; // 0=keep vectors, 1=rasterize >=32KB, 2=rasterize >=4KB
+            public int VecW;
+            public long VecQ;
+        }
+
+        private static readonly LadderRung[] AdaptiveLadder = new LadderRung[]
+        {
+            new LadderRung { ImgQ = 90, ImgMaxDim = 0,    VecMode = 0, VecW = 0,    VecQ = 0 },
+            new LadderRung { ImgQ = 84, ImgMaxDim = 0,    VecMode = 0, VecW = 0,    VecQ = 0 },
+            new LadderRung { ImgQ = 78, ImgMaxDim = 1500, VecMode = 0, VecW = 0,    VecQ = 0 },
+            new LadderRung { ImgQ = 72, ImgMaxDim = 1360, VecMode = 0, VecW = 0,    VecQ = 0 },
+            new LadderRung { ImgQ = 64, ImgMaxDim = 1220, VecMode = 0, VecW = 0,    VecQ = 0 },
+            new LadderRung { ImgQ = 76, ImgMaxDim = 1400, VecMode = 1, VecW = 1320, VecQ = 76 },
+            new LadderRung { ImgQ = 68, ImgMaxDim = 1280, VecMode = 1, VecW = 1180, VecQ = 68 },
+            new LadderRung { ImgQ = 60, ImgMaxDim = 1160, VecMode = 1, VecW = 1060, VecQ = 60 },
+            new LadderRung { ImgQ = 52, ImgMaxDim = 1060, VecMode = 1, VecW = 960,  VecQ = 52 },
+            new LadderRung { ImgQ = 44, ImgMaxDim = 960,  VecMode = 1, VecW = 860,  VecQ = 44 },
+            new LadderRung { ImgQ = 38, ImgMaxDim = 880,  VecMode = 1, VecW = 790,  VecQ = 38 },
+            new LadderRung { ImgQ = 32, ImgMaxDim = 800,  VecMode = 1, VecW = 720,  VecQ = 32 },
+            new LadderRung { ImgQ = 26, ImgMaxDim = 720,  VecMode = 1, VecW = 650,  VecQ = 26 },
+            new LadderRung { ImgQ = 20, ImgMaxDim = 640,  VecMode = 1, VecW = 590,  VecQ = 20 },
+            new LadderRung { ImgQ = 24, ImgMaxDim = 680,  VecMode = 2, VecW = 640,  VecQ = 24 },
+            new LadderRung { ImgQ = 18, ImgMaxDim = 580,  VecMode = 2, VecW = 550,  VecQ = 18 },
+            new LadderRung { ImgQ = 15, ImgMaxDim = 500,  VecMode = 2, VecW = 480,  VecQ = 15 }
+        };
+
+        private static long SumSourceDocBytes(Dictionary<int, MultiSourceDocInput> sources)
+        {
+            long sum = 0;
+            var seen = new HashSet<int>();
+            foreach (var sd in sources.Values)
+            {
+                if (sd != null && sd.Bytes != null && seen.Add(sd.DocId))
+                    sum += sd.Bytes.Length;
+            }
+            return Math.Max(1, sum);
+        }
+
+        private static bool PresetHasBand(PdfCompressPreset preset, out int minPct, out int maxPct, out int startIdx)
+        {
+            switch (preset)
+            {
+                case PdfCompressPreset.Light:    minPct = 10; maxPct = 25; startIdx = 1;  return true;
+                case PdfCompressPreset.Balanced: minPct = 30; maxPct = 50; startIdx = 6;  return true;
+                case PdfCompressPreset.Medium:   minPct = 50; maxPct = 70; startIdx = 8;  return true;
+                case PdfCompressPreset.Smallest: minPct = 75; maxPct = 85; startIdx = 11; return true;
+                default:                         minPct = 0;  maxPct = 0;  startIdx = 0;  return false;
+            }
+        }
+
+        public static int BuildMultiSourcePdfAdaptivePreset(
+            Dictionary<int, MultiSourceDocInput> sources,
+            List<MultiSourcePageSpec> pages,
+            List<PageSliceKey> customOrder,
+            string outputPath,
+            PdfCompressPreset preset,
+            Func<int, int, int, long, byte[]> pageRasterizer,
+            Action<int, int> onProgress,
+            out int achievedQuality,
+            out int achievedMaxDim,
+            out int achievedVecMode)
+        {
+            achievedQuality = 100;
+            achievedMaxDim = 0;
+            achievedVecMode = 0;
+
+            int minPct, maxPct, startIdx;
+            if (!PresetHasBand(preset, out minPct, out maxPct, out startIdx))
+                return BuildMultiSourcePdfInternal(sources, pages, customOrder, outputPath, onProgress, preset, null);
+
+            long origBytes = SumSourceDocBytes(sources);
+            long maxAllowed = (long)Math.Round(origBytes * (1.0 - minPct / 100.0)); // Must shrink at least minPct!
+            long minDesired = (long)Math.Round(origBytes * (1.0 - maxPct / 100.0)); // Prefer not crushing below maxPct!
+            double midTarget = origBytes * (1.0 - (minPct + maxPct) * 0.5 / 100.0);
+
+            var imgCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var rasCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            string tmpPath = outputPath + ".cmptmp";
+            string bestPath = outputPath + ".cmpbest";
+            double bestScore = double.MaxValue;
+            long bestSize = long.MaxValue;
+            int bestPages = 0;
+
+            try
+            {
+                int idx = startIdx;
+                var tried = new HashSet<int>();
+                for (int step = 0; step < 8 && idx >= 0 && idx < AdaptiveLadder.Length; step++)
+                {
+                    if (!tried.Add(idx)) break;
+                    var rung = AdaptiveLadder[idx];
+                    var opts = new PdfCompressCustomOptions
+                    {
+                        JpegQuality = rung.ImgQ,
+                        MaxImageDim = rung.ImgMaxDim,
+                        VectorRasterMode = rung.VecMode,
+                        VectorWidthPx = rung.VecW,
+                        VectorJpegQuality = rung.VecQ,
+                        PageRasterizer = pageRasterizer,
+                        DecodedImageCache = imgCache,
+                        RasterPageCache = rasCache
+                    };
+                    int pgCnt = BuildMultiSourcePdfInternal(sources, pages, customOrder, tmpPath, onProgress, preset, opts);
+                    long sz = new FileInfo(tmpPath).Length;
+
+                    bool inBand = (sz <= maxAllowed && sz >= minDesired);
+                    double score = inBand
+                        ? Math.Abs(sz - midTarget)
+                        : (sz > maxAllowed ? (1e12 + (sz - maxAllowed)) : (5e11 + (minDesired - sz)));
+
+                    if (score < bestScore || (bestSize >= origBytes && sz < bestSize))
+                    {
+                        bestScore = score;
+                        bestSize = sz;
+                        bestPages = pgCnt;
+                        achievedQuality = (int)rung.ImgQ;
+                        achievedMaxDim = rung.ImgMaxDim;
+                        achievedVecMode = rung.VecMode;
+                        if (File.Exists(bestPath)) File.Delete(bestPath);
+                        File.Move(tmpPath, bestPath);
+                    }
+
+                    if (inBand) break;
+                    if (sz > maxAllowed)
+                    {
+                        // Need stronger compression
+                        int jump = (sz > maxAllowed * 1.45) ? 2 : 1;
+                        idx = Math.Min(AdaptiveLadder.Length - 1, idx + jump);
+                        if (tried.Contains(idx)) idx++;
+                    }
+                    else
+                    {
+                        // Crushed smaller than maxPct — step UP to preserve higher quality!
+                        idx = idx - 1;
+                    }
+                }
+
+                // If even best wasn't smaller than Lossless, keep Lossless safely
+                if (!File.Exists(bestPath))
+                {
+                    bestPages = BuildMultiSourcePdfInternal(sources, pages, customOrder, outputPath, onProgress, PdfCompressPreset.Lossless, null);
+                    achievedQuality = 100; achievedMaxDim = 0; achievedVecMode = 0;
+                    return bestPages;
+                }
+
+                if (File.Exists(outputPath)) File.Delete(outputPath);
+                File.Move(bestPath, outputPath);
+                return bestPages;
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                try { if (File.Exists(bestPath)) File.Delete(bestPath); } catch { }
+            }
         }
 
         public static int BuildMultiSourcePdfToTargetSize(
@@ -2337,6 +2638,20 @@ namespace PdfSplitApp
             out int achievedQuality,
             out int achievedMaxDim)
         {
+            return BuildMultiSourcePdfToTargetSize(sources, pages, customOrder, outputPath, targetBytes, null, onProgress, out achievedQuality, out achievedMaxDim);
+        }
+
+        public static int BuildMultiSourcePdfToTargetSize(
+            Dictionary<int, MultiSourceDocInput> sources,
+            List<MultiSourcePageSpec> pages,
+            List<PageSliceKey> customOrder,
+            string outputPath,
+            long targetBytes,
+            Func<int, int, int, long, byte[]> pageRasterizer,
+            Action<int, int> onProgress,
+            out int achievedQuality,
+            out int achievedMaxDim)
+        {
             achievedQuality = 100;
             achievedMaxDim = 0;
 
@@ -2344,32 +2659,87 @@ namespace PdfSplitApp
             int outPages = BuildMultiSourcePdf(sources, pages, customOrder, outputPath, onProgress, PdfCompressPreset.Lossless);
             if (new FileInfo(outputPath).Length <= targetBytes) return outPages;
 
-            // Step 2: Walk highest-quality -> smallest ladder until strictly <= targetBytes (or best possible!)
-            int[][] ladder = new int[][]
+            // Step 2: Binary-search the adaptive DCT+JPX+Flate+Vector ladder for the HIGHEST quality <= targetBytes!
+            var imgCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var rasCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            string tmpPath = outputPath + ".tgtmp";
+            string bestFitPath = outputPath + ".tgfit";
+            int bestFitIdx = -1;
+            int bestFitPages = outPages;
+            string smallestPath = outputPath + ".tgmin";
+            long smallestSize = long.MaxValue;
+            int smallestIdx = AdaptiveLadder.Length - 1;
+            int smallestPages = outPages;
+
+            try
             {
-                new[] { 85, 0 },
-                new[] { 78, 2400 },
-                new[] { 72, 2000 },
-                new[] { 65, 1800 },
-                new[] { 58, 1600 },
-                new[] { 50, 1400 },
-                new[] { 42, 1200 },
-                new[] { 35, 1050 },
-                new[] { 28, 900 },
-                new[] { 22, 760 }
-            };
-            for (int i = 0; i < ladder.Length; i++)
-            {
-                int q = ladder[i][0];
-                int md = ladder[i][1];
-                var opt = new PdfCompressCustomOptions { JpegQuality = q, MaxImageDim = md };
-                outPages = BuildMultiSourcePdfInternal(sources, pages, customOrder, outputPath, onProgress, PdfCompressPreset.Balanced, opt);
-                achievedQuality = q;
-                achievedMaxDim = md;
-                if (new FileInfo(outputPath).Length <= targetBytes)
-                    return outPages;
+                int lo = 0;
+                int hi = AdaptiveLadder.Length - 1;
+                while (lo <= hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    var rung = AdaptiveLadder[mid];
+                    var opt = new PdfCompressCustomOptions
+                    {
+                        JpegQuality = rung.ImgQ,
+                        MaxImageDim = rung.ImgMaxDim,
+                        VectorRasterMode = rung.VecMode,
+                        VectorWidthPx = rung.VecW,
+                        VectorJpegQuality = rung.VecQ,
+                        PageRasterizer = pageRasterizer,
+                        DecodedImageCache = imgCache,
+                        RasterPageCache = rasCache
+                    };
+                    int pgCnt = BuildMultiSourcePdfInternal(sources, pages, customOrder, tmpPath, onProgress, PdfCompressPreset.Balanced, opt);
+                    long sz = new FileInfo(tmpPath).Length;
+
+                    if (sz < smallestSize)
+                    {
+                        smallestSize = sz;
+                        smallestIdx = mid;
+                        smallestPages = pgCnt;
+                        if (File.Exists(smallestPath)) File.Delete(smallestPath);
+                        File.Copy(tmpPath, smallestPath, true);
+                    }
+
+                    if (sz <= targetBytes)
+                    {
+                        bestFitIdx = mid;
+                        bestFitPages = pgCnt;
+                        if (File.Exists(bestFitPath)) File.Delete(bestFitPath);
+                        File.Move(tmpPath, bestFitPath);
+                        hi = mid - 1; // Try higher quality!
+                    }
+                    else
+                    {
+                        lo = mid + 1; // Need stronger compression!
+                    }
+                }
+
+                if (bestFitIdx >= 0 && File.Exists(bestFitPath))
+                {
+                    if (File.Exists(outputPath)) File.Delete(outputPath);
+                    File.Move(bestFitPath, outputPath);
+                    achievedQuality = (int)AdaptiveLadder[bestFitIdx].ImgQ;
+                    achievedMaxDim = AdaptiveLadder[bestFitIdx].ImgMaxDim;
+                    return bestFitPages;
+                }
+                if (File.Exists(smallestPath))
+                {
+                    if (File.Exists(outputPath)) File.Delete(outputPath);
+                    File.Move(smallestPath, outputPath);
+                    achievedQuality = (int)AdaptiveLadder[smallestIdx].ImgQ;
+                    achievedMaxDim = AdaptiveLadder[smallestIdx].ImgMaxDim;
+                    return smallestPages;
+                }
+                return outPages;
             }
-            return outPages;
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                try { if (File.Exists(bestFitPath)) File.Delete(bestFitPath); } catch { }
+                try { if (File.Exists(smallestPath)) File.Delete(smallestPath); } catch { }
+            }
         }
 
         public static int BuildMultiSourcePdf(
@@ -2451,7 +2821,7 @@ namespace PdfSplitApp
                             {
                                 byte[] jBytes = srcDoc.Bytes;
                                 int outJc = jc;
-                                if (compressPreset == PdfCompressPreset.Light || compressPreset == PdfCompressPreset.Balanced || compressPreset == PdfCompressPreset.Smallest)
+                                if (compressPreset == PdfCompressPreset.Light || compressPreset == PdfCompressPreset.Balanced || compressPreset == PdfCompressPreset.Medium || compressPreset == PdfCompressPreset.Smallest)
                                 {
                                     int nw, nh;
                                     byte[] optJ = customOpts != null
@@ -2656,7 +3026,137 @@ namespace PdfSplitApp
 
                     if (pspec.LocalPageIndex < 0 || pspec.LocalPageIndex >= rPages.Count) continue;
                     writer.SetReader(reader);
+                    writer.CurrentDocId = srcDoc.DocId;
                     var p = rPages[pspec.LocalPageIndex];
+
+                    // Smart bloated-vector page rasterization (ONLY during lossy adaptive compression when vecMode >= 1)
+                    if (customOpts != null && customOpts.VectorRasterMode > 0 && customOpts.PageRasterizer != null)
+                    {
+                        long contentBytes = GetPageContentStreamBytes(reader, p);
+                        long threshold = customOpts.VectorRasterMode >= 2 ? (4 * 1024) : (32 * 1024);
+                        if (contentBytes >= threshold)
+                        {
+                            string rKey = srcDoc.DocId + ":" + pspec.LocalPageIndex;
+                            byte[] baseJpg = null;
+                            if (customOpts.RasterPageCache != null)
+                                customOpts.RasterPageCache.TryGetValue(rKey, out baseJpg);
+                            if (baseJpg == null)
+                            {
+                                int cacheW = Math.Max(1360, customOpts.VectorWidthPx);
+                                baseJpg = customOpts.PageRasterizer(srcDoc.DocId, pspec.LocalPageIndex, cacheW, 92L);
+                                if (baseJpg != null && customOpts.RasterPageCache != null)
+                                    customOpts.RasterPageCache[rKey] = baseJpg;
+                            }
+                            if (baseJpg != null)
+                            {
+                                int rw, rh;
+                                byte[] finalJpg = ReencodeJpegCustomWithLimit(baseJpg, customOpts.VectorJpegQuality, customOpts.VectorWidthPx,
+                                    (int)Math.Min(int.MaxValue, contentBytes), out rw, out rh);
+                                if (finalJpg != null && finalJpg.Length + 256 < contentBytes)
+                                {
+                                    // Emit rasterized page using the exact same image-page pipeline so cuts/crops/rotations/annotations stay 100% intact!
+                                    var imgDict = new PdfDict();
+                                    imgDict.Set("Type", new PdfName("XObject"));
+                                    imgDict.Set("Subtype", new PdfName("Image"));
+                                    imgDict.Set("Width", new PdfNum(rw));
+                                    imgDict.Set("Height", new PdfNum(rh));
+                                    imgDict.Set("BitsPerComponent", new PdfNum(8));
+                                    imgDict.Set("ColorSpace", new PdfName("DeviceRGB"));
+                                    imgDict.Set("Filter", new PdfName("DCTDecode"));
+                                    imgDict.Set("Length", new PdfNum(finalJpg.Length));
+                                    int rImgId = writer.AddObject(new PdfStream(imgDict, finalJpg));
+
+                                    double rvw = Math.Max(1.0, p.VisualWidthPts);
+                                    double rvh = Math.Max(1.0, p.VisualHeightPts);
+                                    var rCleanCuts = BuildCleanCuts(spec, rvh);
+                                    int rSliceCount = rCleanCuts.Count + 1;
+                                    var rRots = new List<int>(rSliceCount);
+                                    var rDels = new List<bool>(rSliceCount);
+                                    var rCrops = new List<CropInsets>(rSliceCount);
+                                    FillSliceSpecs(spec, rSliceCount, rRots, rDels, rCrops);
+                                    bool rHasAnn = pspec.Annotations != null && pspec.Annotations.HasAny;
+
+                                    if (rCleanCuts.Count == 0 && rCrops[0].IsZero && !rHasAnn)
+                                    {
+                                        if (!rDels[0])
+                                        {
+                                            var pg = new PdfDict();
+                                            pg.Set("Type", new PdfName("Page"));
+                                            pg.Set("Parent", new PdfRef(pagesRootId, 0));
+                                            var mb = MakeRect(0, 0, rvw, rvh);
+                                            pg.Set("MediaBox", mb);
+                                            pg.Set("CropBox", mb);
+                                            int tr = NormalizeExtraRot(rRots[0]);
+                                            if (tr != 0) pg.Set("Rotate", new PdfNum(tr));
+                                            var xo = new PdfDict(); xo.Set("Im0", new PdfRef(rImgId, 0));
+                                            var rd = new PdfDict(); rd.Set("XObject", xo);
+                                            pg.Set("Resources", rd);
+                                            string cm = string.Format(CultureInfo.InvariantCulture, "q\n{0:0.####} 0 0 {1:0.####} 0 0 cm\n/Im0 Do\nQ\n", rvw, rvh);
+                                            byte[] cb = Encoding.ASCII.GetBytes(cm);
+                                            var cd = new PdfDict(); cd.Set("Length", new PdfNum(cb.Length));
+                                            pg.Set("Contents", new PdfRef(writer.AddObject(new PdfStream(cd, cb)), 0));
+                                            int eid = writer.AddObject(pg);
+                                            outPageIds.Add(eid);
+                                            emittedByKey[((long)pspec.GlobalPageIndex << 32) | 0u] = eid;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        var fDict = new PdfDict();
+                                        fDict.Set("Type", new PdfName("XObject"));
+                                        fDict.Set("Subtype", new PdfName("Form"));
+                                        fDict.Set("FormType", new PdfNum(1));
+                                        fDict.Set("BBox", MakeRect(0, 0, rvw, rvh));
+                                        var fxo = new PdfDict(); fxo.Set("Im0", new PdfRef(rImgId, 0));
+                                        var frd = new PdfDict(); frd.Set("XObject", fxo);
+                                        fDict.Set("Resources", frd);
+                                        string fcm = string.Format(CultureInfo.InvariantCulture, "q\n{0:0.####} 0 0 {1:0.####} 0 0 cm\n/Im0 Do\nQ\n", rvw, rvh);
+                                        byte[] fcb = Encoding.ASCII.GetBytes(fcm);
+                                        fDict.Set("Length", new PdfNum(fcb.Length));
+                                        int fId = writer.AddObject(new PdfStream(fDict, fcb));
+                                        var synP = new PdfPageInfo { MediaX0 = 0, MediaY0 = 0, MediaX1 = rvw, MediaY1 = rvh, CropX0 = 0, CropY0 = 0, CropX1 = rvw, CropY1 = rvh, Rotate = 0 };
+                                        var bnds = new List<double>(); bnds.Add(0.0); bnds.AddRange(rCleanCuts); bnds.Add(rvh);
+                                        for (int si = 0; si < bnds.Count - 1; si++)
+                                        {
+                                            if (rDels[si]) continue;
+                                            double y0 = bnds[si], y1 = bnds[si + 1];
+                                            if (y1 - y0 < 0.5) continue;
+                                            CropInsets cr = rCrops[si];
+                                            double inL = Math.Max(0, Math.Min(Math.Max(0, rvw - 10.0), cr.Left));
+                                            double inR = Math.Max(0, Math.Min(Math.Max(0, rvw - inL - 10.0), cr.Right));
+                                            double sH = y1 - y0;
+                                            double inT = Math.Max(0, Math.Min(Math.Max(0, sH - 10.0), cr.Top));
+                                            double inB = Math.Max(0, Math.Min(Math.Max(0, sH - inT - 10.0), cr.Bottom));
+                                            double outW = rvw - inL - inR, outH = sH - inT - inB;
+                                            if (outW < 1.0 || outH < 1.0) continue;
+                                            string ms = ComputeSliceMatrix(synP, inL, y1 - inB);
+                                            var sp = new PdfDict();
+                                            sp.Set("Type", new PdfName("Page"));
+                                            sp.Set("Parent", new PdfRef(pagesRootId, 0));
+                                            var smb = MakeRect(0, 0, outW, outH);
+                                            sp.Set("MediaBox", smb); sp.Set("CropBox", smb);
+                                            if (rRots[si] != 0) sp.Set("Rotate", new PdfNum(rRots[si]));
+                                            var sxo = new PdfDict(); sxo.Set("P0", new PdfRef(fId, 0));
+                                            var srd = new PdfDict(); srd.Set("XObject", sxo);
+                                            sp.Set("Resources", srd);
+                                            string scmd = string.Format(CultureInfo.InvariantCulture, "q\n0 0 {0:0.####} {1:0.####} re W n\n{2} cm\n/P0 Do\nQ\n", outW, outH, ms);
+                                            byte[] scb = Encoding.ASCII.GetBytes(scmd);
+                                            var scd = new PdfDict(); scd.Set("Length", new PdfNum(scb.Length));
+                                            PdfVal bc = new PdfRef(writer.AddObject(new PdfStream(scd, scb)), 0);
+                                            if (rHasAnn) bc = AttachAnnotationOverlay(writer, srd, bc, pspec.Annotations, inL, y0 + inT, y1 - inB, outW);
+                                            sp.Set("Contents", bc);
+                                            int eid = writer.AddObject(sp);
+                                            outPageIds.Add(eid);
+                                            emittedByKey[((long)pspec.GlobalPageIndex << 32) | (uint)si] = eid;
+                                        }
+                                    }
+                                    if (onProgress != null) onProgress(gIdx + 1, totalPages);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     double vh = p.VisualHeightPts;
                     double vw = p.VisualWidthPts;
 
@@ -2984,6 +3484,7 @@ namespace PdfSplitApp
             public PdfCompressPreset CompressPreset = PdfCompressPreset.None;
             public PdfCompressCustomOptions CustomCompressOpts = null;
             public Dictionary<int, PdfStream> StreamOverrides = null;
+            public int CurrentDocId = 0;
 
             public PdfObjectWriter(PdfDocumentReader reader)
             {
@@ -3028,6 +3529,11 @@ namespace PdfSplitApp
 
             public PdfVal CloneValue(PdfVal v)
             {
+                return CloneValue(v, -1);
+            }
+
+            private PdfVal CloneValue(PdfVal v, int sourceObjId)
+            {
                 if (v == null) return PdfNull.Instance;
                 if (v is PdfRef)
                 {
@@ -3066,7 +3572,7 @@ namespace PdfSplitApp
                             _streamHashMap[hk] = newId;
                         }
                     }
-                    SetObject(newId, CloneValue(target));
+                    SetObject(newId, CloneValue(target, oldId));
                     return new PdfRef(newId, 0);
                 }
                 if (v is PdfDict)
@@ -3097,12 +3603,14 @@ namespace PdfSplitApp
 
                     if (CompressPreset != PdfCompressPreset.None)
                     {
-                        var flt = _reader != null ? (_reader.Resolve(src.Dict.Get("Filter")) as PdfName) : (src.Dict.Get("Filter") as PdfName);
-                        var sub = src.Dict.Get("Subtype") as PdfName;
+                        string fltName = GetSingleFilterName(_reader, src.Dict);
+                        var sub = _reader != null ? (_reader.Resolve(src.Dict.Get("Subtype")) as PdfName) : (src.Dict.Get("Subtype") as PdfName);
                         bool isImage = (sub != null && sub.Name == "Image");
+                        bool isLossyPreset = (CompressPreset == PdfCompressPreset.Light || CompressPreset == PdfCompressPreset.Balanced ||
+                                              CompressPreset == PdfCompressPreset.Medium || CompressPreset == PdfCompressPreset.Smallest);
 
                         // 1) Lossless Flate compression for uncompressed streams
-                        if (flt == null && data.Length > 256 && data.Length < 12 * 1024 * 1024)
+                        if (string.IsNullOrEmpty(fltName) && data.Length > 256 && data.Length < 12 * 1024 * 1024)
                         {
                             byte[] z = CompressZlib(data);
                             if (z.Length + 24 < data.Length)
@@ -3111,25 +3619,47 @@ namespace PdfSplitApp
                                 dstDict.Set("Filter", new PdfName("FlateDecode"));
                             }
                         }
-                        // 2) Smart JPEG preset re-encoding (Light Q85 / Balanced Q72 / Smallest Q55)
-                        else if (isImage && flt != null && flt.Name == "DCTDecode" &&
-                                 (CompressPreset == PdfCompressPreset.Light || CompressPreset == PdfCompressPreset.Balanced || CompressPreset == PdfCompressPreset.Smallest) &&
-                                 data.Length > 12 * 1024 && !IsCmykOrMaskedImage(src.Dict, _reader))
+                        // 2) Lossy image optimization for DCTDecode (JPEG), JPXDecode (JPEG 2000), AND FlateDecode RGB/Gray images!
+                        else if (isImage && isLossyPreset && data.Length > 8 * 1024 &&
+                                 (fltName == "DCTDecode" || fltName == "JPXDecode" || (fltName == "FlateDecode" && data.Length > 16 * 1024)) &&
+                                 IsSafeOpaqueCompressibleImage(src.Dict, _reader, fltName))
                         {
-                            int nw, nh;
-                            byte[] reJpg = CustomCompressOpts != null
-                                ? ReencodeJpegCustom(data, CustomCompressOpts.JpegQuality, CustomCompressOpts.MaxImageDim, out nw, out nh)
-                                : ReencodeJpegForPreset(data, CompressPreset, out nw, out nh);
-                            if (reJpg != null && reJpg.Length < data.Length)
+                            byte[] srcJpeg = null;
+                            if (fltName == "DCTDecode")
                             {
-                                data = reJpg;
-                                dstDict.Set("Width", new PdfNum(nw));
-                                dstDict.Set("Height", new PdfNum(nh));
-                                dstDict.Set("ColorSpace", new PdfName("DeviceRGB"));
-                                dstDict.Set("BitsPerComponent", new PdfNum(8));
-                                dstDict.Set("Filter", new PdfName("DCTDecode"));
-                                dstDict.Map.Remove("DecodeParms");
-                                dstDict.Order.Remove("DecodeParms");
+                                srcJpeg = data;
+                            }
+                            else
+                            {
+                                string ck = CurrentDocId + ":" + sourceObjId;
+                                if (CustomCompressOpts != null && CustomCompressOpts.DecodedImageCache != null)
+                                    CustomCompressOpts.DecodedImageCache.TryGetValue(ck, out srcJpeg);
+                                if (srcJpeg == null)
+                                {
+                                    srcJpeg = DecodeImageStreamToInterimJpeg(src, _reader, fltName);
+                                    if (srcJpeg != null && CustomCompressOpts != null && CustomCompressOpts.DecodedImageCache != null)
+                                        CustomCompressOpts.DecodedImageCache[ck] = srcJpeg;
+                                }
+                            }
+
+                            if (srcJpeg != null)
+                            {
+                                int nw, nh;
+                                int limitBytes = data.Length - 64;
+                                byte[] reJpg = CustomCompressOpts != null
+                                    ? ReencodeJpegCustomWithLimit(srcJpeg, CustomCompressOpts.JpegQuality, CustomCompressOpts.MaxImageDim, limitBytes, out nw, out nh)
+                                    : ReencodeJpegForPreset(srcJpeg, CompressPreset, out nw, out nh);
+                                if (reJpg != null && reJpg.Length < data.Length)
+                                {
+                                    data = reJpg;
+                                    dstDict.Set("Width", new PdfNum(nw));
+                                    dstDict.Set("Height", new PdfNum(nh));
+                                    dstDict.Set("ColorSpace", new PdfName("DeviceRGB"));
+                                    dstDict.Set("BitsPerComponent", new PdfNum(8));
+                                    dstDict.Set("Filter", new PdfName("DCTDecode"));
+                                    dstDict.Map.Remove("DecodeParms");
+                                    dstDict.Order.Remove("DecodeParms");
+                                }
                             }
                         }
                     }
