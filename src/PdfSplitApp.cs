@@ -1051,7 +1051,8 @@ namespace PdfSplitApp
                 Margin = Padding.Empty
             };
 
-            AddToolBtn(annotToolsFlow, AnnotationTool.SelectCut, "Select / Add Red Cut Line  (Click again or Esc to deselect)");
+            AddToolBtn(annotToolsFlow, AnnotationTool.SelectCut, "Select Tool — Select, move & resize Text, Signature, Image, Highlighter & Marks  (Click again or Esc to deselect)");
+            AddToolBtn(annotToolsFlow, AnnotationTool.SplitLine, "PDF Split Line — Click page to draw horizontal red cut line  (Click again or Esc to deselect)");
             AddToolBtn(annotToolsFlow, AnnotationTool.Pen, "Pen — Draw on PDF  (Shift = straight line)");
             AddToolBtn(annotToolsFlow, AnnotationTool.Highlighter, "Highlighter — Yellow / Pink + Adjustable Opacity");
             AddToolBtn(annotToolsFlow, AnnotationTool.Eraser, "Eraser / Whiteout (E) — Erase page text, elements or annotations with Auto-BG color match");
@@ -1121,9 +1122,13 @@ namespace PdfSplitApp
             {
                 if (_processing || !HasAnyPages) return;
                 _optDropMenu.Items.Clear();
-                var miAdd = new ToolStripMenuItem("📁  Insert Image / Signature from PC...");
-                miAdd.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
-                miAdd.Click += (s, e) => PromptInsertImageOntoPage();
+                var miAddSig = new ToolStripMenuItem("✍  Insert Signature (Color & Thickness)...");
+                miAddSig.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+                miAddSig.Click += (s, e) => PromptInsertImageOntoPage(true);
+                _optDropMenu.Items.Add(miAddSig);
+
+                var miAdd = new ToolStripMenuItem("📁  Insert Image / Photo / Stamp...");
+                miAdd.Click += (s, e) => PromptInsertImageOntoPage(false);
                 _optDropMenu.Items.Add(miAdd);
 
                 var miPaste = new ToolStripMenuItem("📋  Paste from Clipboard (Ctrl+V)");
@@ -1449,7 +1454,7 @@ namespace PdfSplitApp
             b.Click += (s, e) =>
             {
                 if (_processing) return;
-                if (_cropMode && tool != AnnotationTool.SelectCut) ToggleCropMode();
+                if (_cropMode && tool != AnnotationTool.SelectCut && tool != AnnotationTool.SplitLine) ToggleCropMode();
                 // Toggle: clicking the currently selected tool deselects it (returns to neutral None mode)!
                 if (_activeTool == tool) SelectAnnotationTool(AnnotationTool.None);
                 else SelectAnnotationTool(tool);
@@ -1517,10 +1522,13 @@ namespace PdfSplitApp
                     _lblHint.Text = "Select Area (M): Drag Rect/Round/Lasso to AUTO-COPY   •   Ctrl+V: Paste on ANY page   •   Drag any image file from PC   •   Arrows: Nudge";
                     break;
                 case AnnotationTool.SelectCut:
-                    _lblHint.Text = "Arrow / Cut Mode: Click page to add Red Cut Line   •   Click Arrow or Esc to deselect   •   Drag Text/Box/Image to move";
+                    _lblHint.Text = "Select Tool: Click any Text, Signature, Image, Highlighter or Mark to select, move or resize   •   Click icon or Esc to deselect";
+                    break;
+                case AnnotationTool.SplitLine:
+                    _lblHint.Text = "Split Line Tool: Click page to add horizontal Red Cut Line   •   Drag line to adjust   •   Right-click line to delete   •   Esc to deselect";
                     break;
                 default:
-                    _lblHint.Text = "Neutral Mode (No tool selected)   •   Click Arrow for Red Cut Line   •   M: Copy Area   •   E: Eraser   •   Ctrl+S: Save";
+                    _lblHint.Text = "Neutral Mode (No tool selected)   •   Arrow: Select Items   •   Split Line: Cut Page   •   M: Copy Area   •   E: Eraser   •   Ctrl+S: Save";
                     break;
             }
         }
@@ -1846,8 +1854,73 @@ namespace PdfSplitApp
             }
             else if (showMode == AnnotationTool.Text)
             {
-                var cmbFont = new ComboBox { Width = 112, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5f), Margin = new Padding(0, 4, 4, 0), TabStop = false };
-                cmbFont.Items.AddRange(new object[] { "Arial", "Calibri", "Times New Roman", "Segoe UI", "Courier New", "Mangal" });
+                EmbeddedFontRegistry.EnsureLoaded();
+                var baseFonts = new string[] { "Arial", "Calibri", "Times New Roman", "Segoe UI", "Courier New", "Mangal" };
+                var hwFonts = EmbeddedFontRegistry.HandwritingFontNames;
+                var allFontItems = new string[baseFonts.Length + hwFonts.Length];
+                Array.Copy(baseFonts, 0, allFontItems, 0, baseFonts.Length);
+                Array.Copy(hwFonts, 0, allFontItems, baseFonts.Length, hwFonts.Length);
+                int hwStartIdx = baseFonts.Length;
+
+                var cmbFont = new ComboBox
+                {
+                    Width = 148,
+                    DropDownWidth = 248,
+                    DropDownStyle = ComboBoxStyle.DropDownList,
+                    DrawMode = DrawMode.OwnerDrawFixed,
+                    ItemHeight = 25,
+                    Font = new Font("Segoe UI", 8.5f),
+                    Margin = new Padding(0, 4, 4, 0),
+                    TabStop = false,
+                    MaxDropDownItems = 14
+                };
+                for (int i = 0; i < allFontItems.Length; i++) cmbFont.Items.Add(allFontItems[i]);
+                cmbFont.DrawItem += (s, ev) =>
+                {
+                    if (ev.Index < 0 || ev.Index >= cmbFont.Items.Count) return;
+                    string fName = cmbFont.Items[ev.Index].ToString();
+                    bool isDropItem = (ev.State & DrawItemState.ComboBoxEdit) == 0;
+                    bool isSelected = (ev.State & DrawItemState.Selected) == DrawItemState.Selected;
+                    bool isHw = (ev.Index >= hwStartIdx);
+
+                    ev.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    ev.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    Color bg = isSelected ? Color.FromArgb(219, 234, 254) : Color.White;
+                    using (var bgBr = new SolidBrush(bg)) ev.Graphics.FillRectangle(bgBr, ev.Bounds);
+
+                    if (isDropItem && ev.Index == hwStartIdx)
+                    {
+                        using (var sepPen = new Pen(Color.FromArgb(203, 213, 225), 1f))
+                            ev.Graphics.DrawLine(sepPen, ev.Bounds.Left + 6, ev.Bounds.Top, ev.Bounds.Right - 6, ev.Bounds.Top);
+                    }
+
+                    var tmpTa = new TextAnnotation
+                    {
+                        FontFamily = fName,
+                        FontSizePts = isDropItem ? (isHw ? 15.5f : 12.5f) : (isHw ? 13.0f : 11.5f)
+                    };
+                    Color fg = isSelected ? Color.FromArgb(29, 78, 216) : Color.FromArgb(15, 23, 42);
+                    using (var pf = tmpTa.CreateFont(1.0f))
+                    using (var fgBr = new SolidBrush(fg))
+                    using (var sf = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        int rightPad = (isDropItem && isHw) ? 74 : 4;
+                        var textR = new Rectangle(ev.Bounds.Left + 6, ev.Bounds.Top, Math.Max(10, ev.Bounds.Width - 6 - rightPad), ev.Bounds.Height);
+                        ev.Graphics.DrawString(fName, pf, fgBr, textR, sf);
+                    }
+
+                    if (isDropItem && isHw)
+                    {
+                        using (var tagF = new Font("Segoe UI", 6.8f, FontStyle.Bold))
+                        using (var tagBr = new SolidBrush(isSelected ? Color.FromArgb(37, 99, 235) : Color.FromArgb(100, 116, 139)))
+                        using (var tagSf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+                        {
+                            var tagR = new Rectangle(ev.Bounds.Right - 76, ev.Bounds.Top, 70, ev.Bounds.Height);
+                            ev.Graphics.DrawString("Handwriting", tagF, tagBr, tagR, tagSf);
+                        }
+                    }
+                };
+
                 int fi = cmbFont.FindStringExact(_textFontFamily);
                 cmbFont.SelectedIndex = fi >= 0 ? fi : 0;
                 cmbFont.SelectedIndexChanged += (s, e) =>
@@ -1856,6 +1929,7 @@ namespace PdfSplitApp
                     _textFontFamily = cmbFont.Text;
                     ApplyTextStyleChange();
                 };
+                _toolTip.SetToolTip(cmbFont, "Font Family — Includes 5 real Indian Handwriting fonts (English + Hindi)");
                 _annotOptions.Controls.Add(cmbFont);
 
                 // Editable dropdown: choose preset OR type ANY custom font size!
@@ -1966,6 +2040,148 @@ namespace PdfSplitApp
                 WireHoverMenu(btnBlendDrop, openBlendMenu);
                 _toolTip.SetToolTip(btnBlendDrop, "Background Blending (Hover or Click) — Makes pasted images/signatures blend invisibly!");
                 _annotOptions.Controls.Add(btnBlendDrop);
+
+                // 3) Selected Image vs Signature toggle + Signature-ONLY Ink Color / Darkness / Thickness!
+                ImageAnnotation selIm = null;
+                if (_canvas.SelectedImageIndex >= 0 && _currentPage >= 0 && _currentPage < _loadedPages.Count)
+                {
+                    var curAnn = GetOrCreateState(_currentPage).Annotations;
+                    if (curAnn != null && _canvas.SelectedImageIndex < curAnn.Images.Count)
+                        selIm = curAnn.Images[_canvas.SelectedImageIndex];
+                }
+                if (selIm != null)
+                {
+                    bool isSig = selIm.IsSignature;
+                    var btnModeToggle = MakeOptDropPill(isSig ? "✍ Signature ▾" : "🖼 Image ▾",
+                        isSig ? Color.FromArgb(238, 242, 255) : Color.FromArgb(248, 250, 252),
+                        isSig ? Color.FromArgb(67, 56, 202) : Color.FromArgb(51, 65, 85),
+                        isSig ? Color.FromArgb(129, 140, 248) : Color.FromArgb(203, 213, 225));
+                    btnModeToggle.Margin = new Padding(4, 3, 2, 0);
+                    Action<Button> openTypeMenu = target =>
+                    {
+                        _optDropMenu.Items.Clear();
+                        AddCheckMenuItem("✍  Signature Mode  —  Unlock Ink Color, Dark & Thickness (BG untouched)", isSig, () =>
+                        {
+                            _canvas.ApplySignatureStyleToSelectedImage(true, selIm.RecolorInk, selIm.InkColor, selIm.InkDarkness, selIm.InkThickness, true);
+                            RebuildAnnotOptionsPanel();
+                        });
+                        AddCheckMenuItem("🖼  Image / Photo Mode  —  Keep original photo colors", !isSig, () =>
+                        {
+                            _canvas.ApplySignatureStyleToSelectedImage(false, false, selIm.InkColor, 0, 0, true);
+                            RebuildAnnotOptionsPanel();
+                        });
+                        _optDropMenu.Show(target, new Point(0, target.Height + 2));
+                    };
+                    WireHoverMenu(btnModeToggle, openTypeMenu);
+                    _toolTip.SetToolTip(btnModeToggle, "Switch between Signature Mode (dynamic ink color + thickness) and normal Image Mode");
+                    _annotOptions.Controls.Add(btnModeToggle);
+
+                    if (isSig)
+                    {
+                        // Signature-ONLY Dynamic Ink Color Swatches (BG NEVER changes!)
+                        AddOptLabel("Ink:");
+                        var btnOrig = MakeOptPill("Orig", !selIm.RecolorInk, 0,
+                            Color.FromArgb(226, 232, 240), Color.FromArgb(15, 23, 42), Color.FromArgb(71, 85, 105));
+                        btnOrig.Margin = new Padding(0, 3, 2, 0);
+                        btnOrig.Click += (s, e) =>
+                        {
+                            _canvas.ApplySignatureStyleToSelectedImage(true, false, selIm.InkColor, selIm.InkDarkness, selIm.InkThickness, true);
+                            RebuildAnnotOptionsPanel();
+                        };
+                        _toolTip.SetToolTip(btnOrig, "Keep original signature ink color");
+                        _annotOptions.Controls.Add(btnOrig);
+
+                        Color[] inkSwatches = new[]
+                        {
+                            Color.FromArgb(15, 23, 42),    // Deep Black
+                            Color.FromArgb(30, 58, 138),   // Royal Blue
+                            Color.FromArgb(0, 71, 171),    // Ballpoint Blue
+                            Color.FromArgb(220, 38, 38)    // Red Ink
+                        };
+                        Color activeInk = selIm.RecolorInk ? selIm.InkColor : Color.Transparent;
+                        AddColorSwatches(inkSwatches, activeInk, c =>
+                        {
+                            _canvas.ApplySignatureStyleToSelectedImage(true, true, c, selIm.InkDarkness, selIm.InkThickness, true);
+                            RebuildAnnotOptionsPanel();
+                        });
+
+                        var btnInkPicker = new ColorPaletteButton(26, 24)
+                        {
+                            ActiveColor = selIm.RecolorInk ? selIm.InkColor : Color.FromArgb(30, 58, 138),
+                            AutoMode = false,
+                            Margin = new Padding(1, 3, 4, 0)
+                        };
+                        btnInkPicker.Click += (s, e) =>
+                        {
+                            using (var cd = new ColorDialog { Color = selIm.RecolorInk ? selIm.InkColor : Color.FromArgb(30, 58, 138), FullOpen = true })
+                            {
+                                if (cd.ShowDialog(this) == DialogResult.OK)
+                                {
+                                    _canvas.ApplySignatureStyleToSelectedImage(true, true, cd.Color, selIm.InkDarkness, selIm.InkThickness, true);
+                                    RebuildAnnotOptionsPanel();
+                                }
+                            }
+                        };
+                        _toolTip.SetToolTip(btnInkPicker, "Pick ANY dynamic signature ink color (Background NEVER changes!)");
+                        _annotOptions.Controls.Add(btnInkPicker);
+
+                        // Signature Darkness / Lightness (Dark / Halka)
+                        string toneLbl = selIm.InkDarkness == 0 ? "Tone: Normal ▾"
+                            : (selIm.InkDarkness > 0 ? ("Dark +" + selIm.InkDarkness + " ▾") : ("Light " + selIm.InkDarkness + " ▾"));
+                        var btnTone = MakeOptDropPill(toneLbl,
+                            selIm.InkDarkness == 0 ? Color.FromArgb(248, 250, 252) : Color.FromArgb(239, 246, 255),
+                            selIm.InkDarkness == 0 ? Color.FromArgb(51, 65, 85) : Color.FromArgb(29, 78, 216),
+                            selIm.InkDarkness == 0 ? Color.FromArgb(203, 213, 225) : Color.FromArgb(147, 197, 253));
+                        btnTone.Margin = new Padding(2, 3, 2, 0);
+                        Action<Button> openToneMenu = target =>
+                        {
+                            _optDropMenu.Items.Clear();
+                            int[] dVals = new int[] { -40, -20, 0, 25, 55, 85, 100 };
+                            string[] dNames = new string[] { "Very Light (Halka -40)", "Light (Halka -20)", "Normal (Original)", "Dark (+25)", "Darker (+55)", "Extra Dark (+85)", "Deep Ink (+100)" };
+                            for (int i = 0; i < dVals.Length; i++)
+                            {
+                                int dv = dVals[i];
+                                AddCheckMenuItem(dNames[i], selIm.InkDarkness == dv, () =>
+                                {
+                                    _canvas.ApplySignatureStyleToSelectedImage(true, selIm.RecolorInk, selIm.InkColor, dv, selIm.InkThickness, true);
+                                    RebuildAnnotOptionsPanel();
+                                });
+                            }
+                            _optDropMenu.Show(target, new Point(0, target.Height + 2));
+                        };
+                        WireHoverMenu(btnTone, openToneMenu);
+                        _toolTip.SetToolTip(btnTone, "Signature Darkness / Lightness (Dark / Halka)");
+                        _annotOptions.Controls.Add(btnTone);
+
+                        // Signature Thickness (Mota / Patla)
+                        string thickLbl = selIm.InkThickness == 0 ? "Thick: 0 ▾"
+                            : (selIm.InkThickness > 0 ? ("Bold +" + selIm.InkThickness + " ▾") : ("Thin " + selIm.InkThickness + " ▾"));
+                        var btnThick = MakeOptDropPill(thickLbl,
+                            selIm.InkThickness == 0 ? Color.FromArgb(248, 250, 252) : Color.FromArgb(239, 246, 255),
+                            selIm.InkThickness == 0 ? Color.FromArgb(51, 65, 85) : Color.FromArgb(29, 78, 216),
+                            selIm.InkThickness == 0 ? Color.FromArgb(203, 213, 225) : Color.FromArgb(147, 197, 253));
+                        btnThick.Margin = new Padding(2, 3, 2, 0);
+                        Action<Button> openThickMenu = target =>
+                        {
+                            _optDropMenu.Items.Clear();
+                            int[] tVals = new int[] { -2, -1, 0, 1, 2, 3, 4 };
+                            string[] tNames = new string[] { "Very Thin (Patla -2)", "Thin (Patla -1)", "Normal (0)", "Bold (Mota +1)", "Bolder (Mota +2)", "Thick (Mota +3)", "Heavy (Mota +4)" };
+                            for (int i = 0; i < tVals.Length; i++)
+                            {
+                                int tv = tVals[i];
+                                AddCheckMenuItem(tNames[i], selIm.InkThickness == tv, () =>
+                                {
+                                    _canvas.ApplySignatureStyleToSelectedImage(true, selIm.RecolorInk, selIm.InkColor, selIm.InkDarkness, tv, true);
+                                    RebuildAnnotOptionsPanel();
+                                });
+                            }
+                            _optDropMenu.Show(target, new Point(0, target.Height + 2));
+                        };
+                        WireHoverMenu(btnThick, openThickMenu);
+                        _toolTip.SetToolTip(btnThick, "Signature Stroke Thickness (Mota / Patla) — Background stays transparent!");
+                        _annotOptions.Controls.Add(btnThick);
+                    }
+                }
             }
             else if (showMode == AnnotationTool.Tick || showMode == AnnotationTool.Cross)
             {
@@ -2001,6 +2217,56 @@ namespace PdfSplitApp
                 cmb.LostFocus += (s, e) => applySz();
                 _annotOptions.Controls.Add(cmb);
             }
+            else if (showMode == AnnotationTool.SplitLine)
+            {
+                var stCur = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? GetOrCreateState(_currentPage) : null;
+                int cutCount = (stCur != null && stCur.Cuts != null) ? stCur.Cuts.Count : 0;
+
+                AddOptLabel("Split Lines: " + cutCount);
+
+                var btnCenter = MakeOptPill("+ Center (50%)", false, 0,
+                    Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216), Color.FromArgb(147, 197, 253));
+                btnCenter.Margin = new Padding(6, 3, 4, 0);
+                btnCenter.Click += (s, e) =>
+                {
+                    if (_processing || _currentPage < 0) return;
+                    double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
+                    Canvas_AddLine(vh * 0.5);
+                    RebuildAnnotOptionsPanel();
+                };
+                _toolTip.SetToolTip(btnCenter, "Add a horizontal split line at the exact 50% vertical center of this page");
+                _annotOptions.Controls.Add(btnCenter);
+
+                var btnClrCuts = MakeOptPill("Clear Cuts", false, 0,
+                    Color.FromArgb(254, 242, 242), Color.FromArgb(185, 28, 28), Color.FromArgb(220, 38, 38));
+                btnClrCuts.Margin = new Padding(0, 3, 6, 0);
+                btnClrCuts.ForeColor = Color.FromArgb(185, 28, 28);
+                btnClrCuts.BackColor = Color.FromArgb(254, 242, 242);
+                btnClrCuts.Enabled = (cutCount > 0);
+                btnClrCuts.Click += (s, e) =>
+                {
+                    if (_processing || _currentPage < 0) return;
+                    var st = GetOrCreateState(_currentPage);
+                    if (st.Cuts.Count == 0) return;
+                    PushUndoSnapshot(_currentPage, st);
+                    while (st.Cuts.Count > 0) st.RemoveCut(st.Cuts.Count - 1);
+                    _canvas.UpdateState(st);
+                    RebuildAnnotOptionsPanel();
+                    UpdateUiState();
+                };
+                _toolTip.SetToolTip(btnClrCuts, "Remove all horizontal split lines on the current page (Undo safe)");
+                _annotOptions.Controls.Add(btnClrCuts);
+
+                var lblTip = new Label
+                {
+                    Text = "Click page to draw horizontal cut line  •  Drag to adjust  •  Right-click to delete",
+                    AutoSize = true,
+                    ForeColor = Color.FromArgb(185, 28, 28),
+                    Font = new Font("Segoe UI", 8.0f),
+                    Margin = new Padding(4, 7, 0, 0)
+                };
+                _annotOptions.Controls.Add(lblTip);
+            }
             else if (showMode == AnnotationTool.None)
             {
                 var lbl = new Label
@@ -2017,7 +2283,7 @@ namespace PdfSplitApp
             {
                 var lbl = new Label
                 {
-                    Text = "Click page to add Red Cut Line  •  Click Arrow again or press Esc to deselect",
+                    Text = "Select Mode: Click any Text, Signature, Image, Highlighter or Mark to select, move or resize",
                     AutoSize = true,
                     ForeColor = Color.FromArgb(29, 78, 216),
                     Font = new Font("Segoe UI", 8.25f),
@@ -2228,6 +2494,7 @@ namespace PdfSplitApp
                                 var bmp = new Bitmap(clipRaw);
                                 bool isUniform;
                                 Color srcBg = AnnotationRenderer.SamplePerimeterBgColor(bmp, out isUniform);
+                                bool isLikelySig = AnnotationRenderer.DetectLikelySignature(bmp, srcBg, isUniform);
                                 double vw = _loadedPages[_currentPage].Info.VisualWidthPts;
                                 double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
                                 float wPts = Math.Min((float)vw * 0.55f, Math.Max(24f, bmp.Width * 0.75f));
@@ -2245,7 +2512,8 @@ namespace PdfSplitApp
                                     BlendMode = isUniform ? ImageBlendMode.AutoKnockout : ImageBlendMode.Normal,
                                     BlendTolerance = _imgBlendTolerance,
                                     FeatherPx = _imgFeatherPx,
-                                    SourceBgColor = srcBg
+                                    SourceBgColor = srcBg,
+                                    IsSignature = isLikelySig
                                 };
                             }
                         }
@@ -2279,10 +2547,15 @@ namespace PdfSplitApp
 
         private void PromptInsertImageOntoPage()
         {
+            PromptInsertImageOntoPage(false);
+        }
+
+        private void PromptInsertImageOntoPage(bool forceSignature)
+        {
             if (_processing || !HasAnyPages || _gridMode) return;
             using (var ofd = new OpenFileDialog
             {
-                Title = "Select Image to Place on Page",
+                Title = forceSignature ? "Select Signature Image to Place on Page" : "Select Image to Place on Page",
                 Filter = "Image Files|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|All Files|*.*",
                 Multiselect = true
             })
@@ -2290,7 +2563,7 @@ namespace PdfSplitApp
                 if (ofd.ShowDialog(this) == DialogResult.OK && ofd.FileNames.Length > 0)
                 {
                     PointF c = _canvas.GetViewportCenterPdfPts();
-                    InsertImageFilesAtPdfPt(ofd.FileNames, c);
+                    InsertImageFilesAtPdfPt(ofd.FileNames, c, forceSignature);
                 }
             }
         }
@@ -2300,10 +2573,15 @@ namespace PdfSplitApp
             if (_processing || !HasAnyPages || files == null || files.Length == 0) return;
             if (_cropMode) ToggleCropMode();
             PointF pdfPt = _canvas.ScreenPointToPdfPtsClamped(screenPt);
-            InsertImageFilesAtPdfPt(files, pdfPt);
+            InsertImageFilesAtPdfPt(files, pdfPt, false);
         }
 
         private void InsertImageFilesAtPdfPt(string[] files, PointF pdfCenter)
+        {
+            InsertImageFilesAtPdfPt(files, pdfCenter, false);
+        }
+
+        private void InsertImageFilesAtPdfPt(string[] files, PointF pdfCenter, bool forceSignature)
         {
             double pageW = _loadedPages[_currentPage].Info.VisualWidthPts;
             double pageH = _loadedPages[_currentPage].Info.VisualHeightPts;
@@ -2335,6 +2613,7 @@ namespace PdfSplitApp
                     }
                     bool isUniform;
                     Color srcBg = AnnotationRenderer.SamplePerimeterBgColor(loaded, out isUniform);
+                    bool isSig = forceSignature || AnnotationRenderer.DetectLikelySignature(loaded, srcBg, isUniform);
                     float wPts = Math.Min((float)pageW * 0.50f, Math.Max(36f, loaded.Width * 0.50f));
                     float hPts = wPts * (loaded.Height / (float)Math.Max(1, loaded.Width));
                     if (hPts > (float)pageH * 0.50f)
@@ -2350,10 +2629,11 @@ namespace PdfSplitApp
                         YPts = Math.Max(2f, Math.Min(Math.Max(2f, (float)pageH - hPts - 2f), pdfCenter.Y - hPts * 0.5f + off)),
                         WidthPts = wPts,
                         HeightPts = hPts,
-                        BlendMode = isUniform ? ImageBlendMode.AutoKnockout : ImageBlendMode.Normal,
+                        BlendMode = (isUniform || isSig) ? ImageBlendMode.AutoKnockout : ImageBlendMode.Normal,
                         BlendTolerance = _imgBlendTolerance,
                         FeatherPx = _imgFeatherPx,
-                        SourceBgColor = srcBg
+                        SourceBgColor = srcBg,
+                        IsSignature = isSig
                     };
                     im.TargetBgColor = _canvas.SampleAutoBgBehindPdfRect(im.GetBoundsPts());
                     _canvas.InsertImageAnnotation(im);
@@ -2364,7 +2644,9 @@ namespace PdfSplitApp
             if (placed > 0)
             {
                 RebuildAnnotOptionsPanel();
-                SetStatus(string.Format("Inserted {0} image{1}! Drag smoothly • Corner resize • Auto/Match/Normal blend", placed, placed == 1 ? "" : "s"),
+                SetStatus(string.Format(forceSignature
+                    ? "Inserted {0} signature{1}! Change Ink Color / Dark / Thickness above • Drag corners to resize"
+                    : "Inserted {0} image{1}! Drag smoothly • Corner resize • Switch Signature/Image above", placed, placed == 1 ? "" : "s"),
                     Color.FromArgb(21, 128, 61));
             }
         }
@@ -4064,6 +4346,7 @@ namespace PdfSplitApp
                     st.SliceCrops[s] = _globalCropTemplate;
             }
             _canvas.UpdateState(st);
+            if (_activeTool == AnnotationTool.SplitLine) RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
@@ -4076,6 +4359,7 @@ namespace PdfSplitApp
             PushUndoSnapshot(_currentPage, st);
             st.RemoveCut(index);
             _canvas.UpdateState(st);
+            if (_activeTool == AnnotationTool.SplitLine) RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
@@ -6639,6 +6923,23 @@ namespace PdfSplitApp
             Invalidate();
         }
 
+        public void ApplySignatureStyleToSelectedImage(bool isSignature, bool recolorInk, Color inkColor, int inkDarkness, int inkThickness, bool pushUndoNow)
+        {
+            if (_selImageIdx < 0 || _state.Annotations == null || _selImageIdx >= _state.Annotations.Images.Count) return;
+            PageEditState before = pushUndoNow ? _state.Clone() : null;
+            var im = _state.Annotations.Images[_selImageIdx];
+            im.IsSignature = isSignature;
+            im.RecolorInk = isSignature && recolorInk;
+            im.InkColor = inkColor;
+            im.InkDarkness = Math.Max(-50, Math.Min(100, inkDarkness));
+            im.InkThickness = Math.Max(-2, Math.Min(4, inkThickness));
+            if (isSignature && im.RecolorInk && im.BlendMode == ImageBlendMode.Normal)
+                im.BlendMode = ImageBlendMode.AutoKnockout;
+            im.InvalidateCache();
+            if (pushUndoNow && before != null && OnAnnotationCommit != null) OnAnnotationCommit(before);
+            Invalidate();
+        }
+
         public ImageAnnotation GetSelectedImageClone()
         {
             if (_selImageIdx < 0 || _state.Annotations == null || _selImageIdx >= _state.Annotations.Images.Count) return null;
@@ -7735,6 +8036,11 @@ namespace PdfSplitApp
                 {
                     if (nw / nh > aspect) nh = Math.Max(8f, nw / aspect);
                     else nw = Math.Max(8f, nh * aspect);
+                    // Clamp to page bounds while preserving exact aspect ratio!
+                    float maxW = (_resizingImgCorner == 0 || _resizingImgCorner == 3) ? r : Math.Max(8f, (float)_pdfW - l);
+                    float maxH = (_resizingImgCorner == 0 || _resizingImgCorner == 1) ? b : Math.Max(8f, (float)_pdfH - t);
+                    if (nw > maxW) { nw = maxW; nh = Math.Max(8f, nw / aspect); }
+                    if (nh > maxH) { nh = maxH; nw = Math.Max(8f, nh * aspect); }
                     if (_resizingImgCorner == 0) { l = r - nw; t = b - nh; }
                     else if (_resizingImgCorner == 1) { r = l + nw; t = b - nh; }
                     else if (_resizingImgCorner == 2) { r = l + nw; b = t + nh; }
@@ -7955,6 +8261,15 @@ namespace PdfSplitApp
             _hoverMouseX = e.X;
             _hoverMouseY = e.Y;
 
+            if (_tool == AnnotationTool.SplitLine)
+            {
+                if (hit >= 0) Cursor = Cursors.SizeNS;
+                else if (onPage) Cursor = Cursors.Cross;
+                else Cursor = Cursors.Default;
+                if (changed) Invalidate();
+                return;
+            }
+
             if (_tool != AnnotationTool.SelectCut && _tool != AnnotationTool.None)
             {
                 if (IsEyedropperPreviewActive() && onPage)
@@ -8011,8 +8326,7 @@ namespace PdfSplitApp
             }
             else if (!_selResizeRect.IsEmpty && _selResizeRect.Contains(e.Location)) Cursor = Cursors.SizeNWSE;
             else if (HitTestTextAnnotation(e.Location, pr) >= 0 || HitTestSymbolAnnotation(e.Location, pr) >= 0 || HitTestImageAnnotation(e.Location, pr) >= 0 || HitTestStrokeAnnotation(e.Location, pr, false, false) >= 0 || HitTestWhiteoutAnnotation(e.Location, pr) >= 0) Cursor = Cursors.SizeAll;
-            else if (hit >= 0) Cursor = Cursors.SizeNS;
-            else if (onPage && _tool == AnnotationTool.SelectCut) Cursor = Cursors.Cross;
+            else if (hit >= 0 && _tool == AnnotationTool.None) Cursor = Cursors.SizeNS;
             else Cursor = Cursors.Default;
 
             if (changed) Invalidate();
@@ -8082,6 +8396,38 @@ namespace PdfSplitApp
                 return;
             }
             if (_cropMode) return;
+
+            // Priority 2.5: SplitLine mode ONLY draws / adjusts / deletes horizontal red split lines!
+            if (_tool == AnnotationTool.SplitLine)
+            {
+                int slHit = HitTestLine(e.Location, pr);
+                if (e.Button == MouseButtons.Right)
+                {
+                    if (slHit >= 0 && OnDeleteLine != null)
+                    {
+                        OnDeleteLine(slHit);
+                        _hoverIndex = -1;
+                        Cursor = Cursors.Cross;
+                    }
+                    return;
+                }
+                if (e.Button == MouseButtons.Left)
+                {
+                    if (slHit >= 0)
+                    {
+                        _dragIndex = slHit;
+                        _dragOrigY = _state.Cuts[slHit];
+                        Capture = true;
+                        Cursor = Cursors.SizeNS;
+                        Invalidate();
+                        return;
+                    }
+                    bool inPageSl = (e.X >= pr.Left && e.X <= pr.Right && e.Y >= pr.Top + 2 && e.Y <= pr.Bottom - 2);
+                    if (inPageSl && OnAddLine != null)
+                        OnAddLine(ScreenYToPdfY(e.Y, pr));
+                }
+                return;
+            }
 
             // Priority 3: Selected annotation delete 'x' button or corner resize handle
             if (e.Button == MouseButtons.Left && !_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location))
@@ -8360,6 +8706,9 @@ namespace PdfSplitApp
                 {
                     _selTextIdx = hitT;
                     _selSymIdx = -1;
+                    _selStrokeIdx = -1;
+                    _selWhiteoutIdx = -1;
+                    _selImageIdx = -1;
                     _annotBeforeSnap = _state.Clone();
                     _draggingText = true;
                     _dragStartPts = ScreenToPdfPt(e.Location, pr);
@@ -8376,6 +8725,8 @@ namespace PdfSplitApp
                     _selSymIdx = hitS;
                     _selTextIdx = -1;
                     _selStrokeIdx = -1;
+                    _selWhiteoutIdx = -1;
+                    _selImageIdx = -1;
                     _annotBeforeSnap = _state.Clone();
                     _draggingSym = true;
                     _dragStartPts = ScreenToPdfPt(e.Location, pr);
@@ -8393,6 +8744,7 @@ namespace PdfSplitApp
                     _selTextIdx = -1;
                     _selSymIdx = -1;
                     _selWhiteoutIdx = -1;
+                    _selImageIdx = -1;
                     _annotBeforeSnap = _state.Clone();
                     _draggingStroke = true;
                     _dragStartPts = ScreenToPdfPt(e.Location, pr);
@@ -8428,6 +8780,7 @@ namespace PdfSplitApp
                     _selTextIdx = -1;
                     _selSymIdx = -1;
                     _selStrokeIdx = -1;
+                    _selImageIdx = -1;
                     _annotBeforeSnap = _state.Clone();
                     _draggingWhiteout = true;
                     _dragStartPts = ScreenToPdfPt(e.Location, pr);
@@ -8445,6 +8798,7 @@ namespace PdfSplitApp
                     _selTextIdx = -1;
                     _selSymIdx = -1;
                     _selWhiteoutIdx = -1;
+                    _selImageIdx = -1;
                     _annotBeforeSnap = _state.Clone();
                     _draggingStroke = true;
                     _dragStartPts = ScreenToPdfPt(e.Location, pr);
@@ -8499,7 +8853,7 @@ namespace PdfSplitApp
                 return;
             }
 
-            if (e.Button == MouseButtons.Left)
+            if (e.Button == MouseButtons.Left && _tool == AnnotationTool.None)
             {
                 if (hit >= 0)
                 {
@@ -8509,11 +8863,6 @@ namespace PdfSplitApp
                     Cursor = Cursors.SizeNS;
                     Invalidate();
                     return;
-                }
-
-                if (insidePage && _tool == AnnotationTool.SelectCut)
-                {
-                    if (OnAddLine != null) OnAddLine(ScreenYToPdfY(e.Y, pr));
                 }
             }
         }
@@ -9009,11 +9358,17 @@ namespace PdfSplitApp
                     DrawCornerDot(g, sr.Right, sr.Top);
                     DrawCornerDot(g, sr.Right, sr.Bottom);
                     DrawCornerDot(g, sr.Left, sr.Bottom);
-                    _selImgCorners[0] = new RectangleF(sr.Left - 8, sr.Top - 8, 16, 16);
-                    _selImgCorners[1] = new RectangleF(sr.Right - 8, sr.Top - 8, 16, 16);
-                    _selImgCorners[2] = new RectangleF(sr.Right - 8, sr.Bottom - 8, 16, 16);
-                    _selImgCorners[3] = new RectangleF(sr.Left - 8, sr.Bottom - 8, 16, 16);
-                    DrawSelDeleteBtn(g, sr.Right + 9f, sr.Top - 9f);
+                    _selImgCorners[0] = new RectangleF(sr.Left - 9, sr.Top - 9, 18, 18);
+                    _selImgCorners[1] = new RectangleF(sr.Right - 9, sr.Top - 9, 18, 18);
+                    _selImgCorners[2] = new RectangleF(sr.Right - 9, sr.Bottom - 9, 18, 18);
+                    _selImgCorners[3] = new RectangleF(sr.Left - 9, sr.Bottom - 9, 18, 18);
+                    DrawSelDeleteBtn(g, sr.Right + 11f, sr.Top - 11f);
+                    if (_resizingImgCorner >= 0)
+                    {
+                        string dimTxt = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm",
+                            im.WidthPts * PT_TO_MM, im.HeightPts * PT_TO_MM);
+                        DrawPill(g, sr.Left, Math.Max(4, sr.Bottom + 6), dimTxt, _badgeBg, Brushes.White, _tagFont);
+                    }
                 }
                 else if (_selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
                 {
@@ -9200,15 +9555,15 @@ namespace PdfSplitApp
             // Slice height tags (left margin subtle tag so right side above red line is clean for Rotate+Delete pill!)
             DrawSliceHeightTags(g, pr, bounds);
 
-            // Faint aim guide line ONLY when SelectCut tool is active and nothing else is selected!
-            if (_tool == AnnotationTool.SelectCut && _selTextIdx < 0 && _selSymIdx < 0 && _selImageIdx < 0 && _selWhiteoutIdx < 0 && _selStrokeIdx < 0 &&
+            // Faint aim guide line ONLY when SplitLine tool is active!
+            if (_tool == AnnotationTool.SplitLine &&
                 _hoverOnPage && _hoverIndex < 0 && _dragIndex < 0 && _hoverBtnKind == SliceBtnKind.None &&
                 _hoverMouseY > pr.Top && _hoverMouseY < pr.Bottom)
             {
                 g.DrawLine(_guidePen, visLeft, _hoverMouseY, visRight, _hoverMouseY);
                 double yMm = ScreenYToPdfY(_hoverMouseY, pr) * PT_TO_MM;
                 DrawPill(g, visLeft + 8, _hoverMouseY - 12,
-                    yMm.ToString("0.0", CultureInfo.InvariantCulture) + " mm  •  Click to cut",
+                    yMm.ToString("0.0", CultureInfo.InvariantCulture) + " mm  •  Click to split",
                     _badgeBg, Brushes.White, _tagFont);
             }
 
@@ -9696,7 +10051,7 @@ namespace PdfSplitApp
 
         private void DrawCornerDot(Graphics g, float cx, float cy)
         {
-            var r = new RectangleF(cx - 3.5f, cy - 3.5f, 7f, 7f);
+            var r = new RectangleF(cx - 4.5f, cy - 4.5f, 9f, 9f);
             g.FillEllipse(_selHandleBrush, r);
             g.DrawEllipse(_selHandlePen, r);
         }

@@ -75,6 +75,9 @@ namespace PdfSplitApp
                 case AnnotationTool.SelectCut:
                     DrawPointerIcon(g, cx, cy, fg);
                     break;
+                case AnnotationTool.SplitLine:
+                    DrawSplitLineIcon(g, cx, cy, fg, Enabled);
+                    break;
                 case AnnotationTool.Pen:
                     DrawPenIcon(g, cx, cy, fg);
                     break;
@@ -115,6 +118,31 @@ namespace PdfSplitApp
                 g.DrawLine(cornerPen, r.Left, r.Top, r.Left, r.Top + 3.2f);
                 g.DrawLine(cornerPen, r.Right - 3.2f, r.Bottom, r.Right, r.Bottom);
                 g.DrawLine(cornerPen, r.Right, r.Bottom - 3.2f, r.Right, r.Bottom);
+            }
+        }
+
+        private static void DrawSplitLineIcon(Graphics g, float cx, float cy, Color c, bool enabled)
+        {
+            // Subtle page frame hints above and below the horizontal split line
+            using (var pagePen = new Pen(enabled ? Color.FromArgb(148, 163, 184) : c, 1.1f))
+            {
+                g.DrawLine(pagePen, cx - 6.0f, cy - 6.5f, cx + 6.0f, cy - 6.5f);
+                g.DrawLine(pagePen, cx - 6.0f, cy - 6.5f, cx - 6.0f, cy - 2.6f);
+                g.DrawLine(pagePen, cx + 6.0f, cy - 6.5f, cx + 6.0f, cy - 2.6f);
+
+                g.DrawLine(pagePen, cx - 6.0f, cy + 6.5f, cx + 6.0f, cy + 6.5f);
+                g.DrawLine(pagePen, cx - 6.0f, cy + 6.5f, cx - 6.0f, cy + 2.6f);
+                g.DrawLine(pagePen, cx + 6.0f, cy + 6.5f, cx + 6.0f, cy + 2.6f);
+            }
+
+            // Crisp horizontal red dashed PDF Split Line with end dots
+            Color cutCol = enabled ? Color.FromArgb(220, 38, 38) : c;
+            using (var cutPen = new Pen(cutCol, 1.9f) { DashStyle = DashStyle.Dash, DashPattern = new float[] { 2.0f, 1.4f }, StartCap = LineCap.Flat, EndCap = LineCap.Flat })
+            using (var dotBrush = new SolidBrush(cutCol))
+            {
+                g.DrawLine(cutPen, cx - 7.0f, cy, cx + 7.0f, cy);
+                g.FillEllipse(dotBrush, cx - 9.2f, cy - 2.0f, 4.0f, 4.0f);
+                g.FillEllipse(dotBrush, cx + 5.2f, cy - 2.0f, 4.0f, 4.0f);
             }
         }
 

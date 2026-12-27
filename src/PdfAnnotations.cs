@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -15,6 +17,7 @@ namespace PdfSplitApp
     {
         None,
         SelectCut,
+        SplitLine,
         Pen,
         Highlighter,
         Eraser,
@@ -22,6 +25,110 @@ namespace PdfSplitApp
         Tick,
         Cross,
         SelectArea
+    }
+
+    public static class EmbeddedFontRegistry
+    {
+        public static readonly string[] HandwritingFontNames = new string[]
+        {
+            "Kalam",
+            "Dekko",
+            "Tillana",
+            "Playpen Sans Deva",
+            "Amita"
+        };
+
+        private static readonly string[] ResourceNames = new string[]
+        {
+            "PdfSplitApp.Fonts.Kalam-Regular.ttf",
+            "PdfSplitApp.Fonts.Dekko-Regular.ttf",
+            "PdfSplitApp.Fonts.Tillana-Regular.ttf",
+            "PdfSplitApp.Fonts.PlaypenSansDeva-Regular.ttf",
+            "PdfSplitApp.Fonts.Amita-Regular.ttf"
+        };
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr AddFontMemResourceEx(IntPtr pbFont, uint cbFont, IntPtr pdv, [In] ref uint pcFonts);
+
+        private static readonly object _initLock = new object();
+        private static bool _initialized;
+        private static PrivateFontCollection _pfc;
+        private static readonly Dictionary<string, FontFamily> _families = new Dictionary<string, FontFamily>(StringComparer.OrdinalIgnoreCase);
+        private static readonly List<IntPtr> _memBlocks = new List<IntPtr>();
+
+        public static void EnsureLoaded()
+        {
+            if (_initialized) return;
+            lock (_initLock)
+            {
+                if (_initialized) return;
+                _pfc = new PrivateFontCollection();
+                Assembly asm = Assembly.GetExecutingAssembly();
+                for (int i = 0; i < ResourceNames.Length; i++)
+                {
+                    try
+                    {
+                        using (Stream s = asm.GetManifestResourceStream(ResourceNames[i]))
+                        {
+                            if (s == null) continue;
+                            byte[] data = new byte[s.Length];
+                            int read = 0;
+                            while (read < data.Length)
+                            {
+                                int n = s.Read(data, read, data.Length - read);
+                                if (n <= 0) break;
+                                read += n;
+                            }
+                            if (read <= 0) continue;
+                            IntPtr ptr = Marshal.AllocCoTaskMem(read);
+                            Marshal.Copy(data, 0, ptr, read);
+                            _memBlocks.Add(ptr);
+                            _pfc.AddMemoryFont(ptr, read);
+                            uint cFonts = 0;
+                            AddFontMemResourceEx(ptr, (uint)read, IntPtr.Zero, ref cFonts);
+                        }
+                    }
+                    catch { }
+                }
+                if (_pfc != null)
+                {
+                    foreach (FontFamily ff in _pfc.Families)
+                    {
+                        if (ff != null && !string.IsNullOrEmpty(ff.Name) && !_families.ContainsKey(ff.Name))
+                            _families[ff.Name] = ff;
+                    }
+                }
+                _initialized = true;
+            }
+        }
+
+        public static bool IsHandwritingFont(string familyName)
+        {
+            if (string.IsNullOrWhiteSpace(familyName)) return false;
+            for (int i = 0; i < HandwritingFontNames.Length; i++)
+            {
+                if (string.Equals(HandwritingFontNames[i], familyName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            EnsureLoaded();
+            return _families.ContainsKey(familyName);
+        }
+
+        public static FontFamily ResolveFontFamily(string familyName)
+        {
+            if (string.IsNullOrWhiteSpace(familyName)) return null;
+            EnsureLoaded();
+            FontFamily ff;
+            if (_families.TryGetValue(familyName, out ff)) return ff;
+            // Handle partial/alias match for variable font names (e.g. "Playpen Sans Deva")
+            foreach (var kv in _families)
+            {
+                if (kv.Key.StartsWith(familyName, StringComparison.OrdinalIgnoreCase) ||
+                    familyName.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value;
+            }
+            return null;
+        }
     }
 
     public enum AreaSelectShape
@@ -191,6 +298,19 @@ namespace PdfSplitApp
             FontStyle safeStyle = style;
             try
             {
+                FontFamily embeddedFf = EmbeddedFontRegistry.ResolveFontFamily(fam);
+                if (embeddedFf != null)
+                {
+                    if (!embeddedFf.IsStyleAvailable(style))
+                    {
+                        safeStyle = FontStyle.Regular;
+                        if (Bold && embeddedFf.IsStyleAvailable(FontStyle.Bold)) safeStyle |= FontStyle.Bold;
+                        if (Italic && embeddedFf.IsStyleAvailable(FontStyle.Italic)) safeStyle |= FontStyle.Italic;
+                        if (Underline && embeddedFf.IsStyleAvailable(FontStyle.Underline)) safeStyle |= FontStyle.Underline;
+                    }
+                    return new Font(embeddedFf, emPx, safeStyle, GraphicsUnit.Pixel);
+                }
+
                 // Inspect style availability with temporary FontFamily,
                 // then construct Font by NAME string so the returned Font NEVER references a disposed FontFamily!
                 using (var ff = new FontFamily(fam))
@@ -302,6 +422,13 @@ namespace PdfSplitApp
         public Color TargetBgColor = Color.White;
         public float Opacity = 1.0f;     // 0.1..1.0
 
+        // Signature-only dynamic ink styling (never modifies background color!)
+        public bool IsSignature;
+        public bool RecolorInk;
+        public Color InkColor = Color.FromArgb(15, 23, 42);
+        public int InkDarkness;          // -50 (Halka/Light) .. +100 (Dark/Deep)
+        public int InkThickness;         // -2 (Thin/Patla) .. +4 (Thick/Mota)
+
         private Bitmap _cachedBmp;
         private string _cacheKey;
 
@@ -332,7 +459,12 @@ namespace PdfSplitApp
                 FeatherPx = FeatherPx,
                 SourceBgColor = SourceBgColor,
                 TargetBgColor = TargetBgColor,
-                Opacity = Opacity
+                Opacity = Opacity,
+                IsSignature = IsSignature,
+                RecolorInk = RecolorInk,
+                InkColor = InkColor,
+                InkDarkness = InkDarkness,
+                InkThickness = InkThickness
             };
         }
 
@@ -362,13 +494,18 @@ namespace PdfSplitApp
         {
             if (RawBitmap == null) return null;
             string key = string.Format(CultureInfo.InvariantCulture,
-                "{0}|{1}|{2}|{3:X6}|{4:X6}|{5:0.00}|{6}|{7}",
+                "{0}|{1}|{2}|{3:X6}|{4:X6}|{5:0.00}|{6}|{7}|{8}|{9}|{10:X6}|{11}|{12}",
                 (int)BlendMode, BlendTolerance, FeatherPx,
                 SourceBgColor.ToArgb() & 0xFFFFFF,
                 TargetBgColor.ToArgb() & 0xFFFFFF,
                 Opacity,
                 IsEllipse ? 1 : 0,
-                NormClipPolygon != null ? NormClipPolygon.Length : 0);
+                NormClipPolygon != null ? NormClipPolygon.Length : 0,
+                IsSignature ? 1 : 0,
+                RecolorInk ? 1 : 0,
+                InkColor.ToArgb() & 0xFFFFFF,
+                InkDarkness,
+                InkThickness);
 
             if (_cachedBmp != null && string.Equals(_cacheKey, key, StringComparison.Ordinal))
                 return _cachedBmp;
@@ -420,7 +557,8 @@ namespace PdfSplitApp
                 }
             }
 
-            if (BlendMode == ImageBlendMode.Normal && Opacity >= 0.995f)
+            bool hasSigEffect = IsSignature && (RecolorInk || InkDarkness != 0 || InkThickness != 0);
+            if (!hasSigEffect && BlendMode == ImageBlendMode.Normal && Opacity >= 0.995f)
                 return dst;
 
             // Fast single-pass LockBits seamless background knock-out / color match + opacity!
@@ -431,6 +569,9 @@ namespace PdfSplitApp
             float tg = TargetBgColor.G;
             float tb = TargetBgColor.B;
             float tol = Math.Max(0f, Math.Min(80f, BlendTolerance));
+            // For signatures with ink effects, ensure background paper is knocked out cleanly even if BlendMode was Normal!
+            bool sigAutoKnock = hasSigEffect && BlendMode == ImageBlendMode.Normal;
+            if (sigAutoKnock && tol < 18f) tol = 24f;
             // Scale tolerance perceptually (0..60 maps nicely to RGB distance 0..160)
             float tolHigh = tol * 2.55f;
             float tolLow = tolHigh * 0.45f;
@@ -456,7 +597,7 @@ namespace PdfSplitApp
                         float pg = row[x + 1];
                         float pr = row[x + 2];
 
-                        if (BlendMode == ImageBlendMode.AutoKnockout && tol > 0.5f)
+                        if ((BlendMode == ImageBlendMode.AutoKnockout || sigAutoKnock) && tol > 0.5f)
                         {
                             float dr = pr - sr;
                             float dg = pg - sg;
@@ -483,6 +624,12 @@ namespace PdfSplitApp
                             float dist = (float)Math.Sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db);
                             if (dist < tolHigh)
                             {
+                                if (hasSigEffect && dist <= tolLow)
+                                {
+                                    // For recolored signatures, keep matched background completely separate from ink
+                                    row[x + 3] = 0;
+                                    continue;
+                                }
                                 float mix = (dist <= tolLow) ? 1f : (1f - ((dist - tolLow) / span));
                                 mix = mix * mix * (3f - 2f * mix);
                                 row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(pb + (tb - pb) * mix)));
@@ -491,7 +638,7 @@ namespace PdfSplitApp
                             }
                         }
 
-                        if (opMul < 0.995f)
+                        if (!hasSigEffect && opMul < 0.995f)
                             a = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(a * opMul)));
                         row[x + 3] = a;
                     }
@@ -500,12 +647,227 @@ namespace PdfSplitApp
             }
             finally { dst.UnlockBits(bd); }
 
+            // Signature-ONLY post pass: Thickness (Mota/Patla) + Darkness (Dark/Halka) + Dynamic Ink Recolor (BG untouched!)
+            if (hasSigEffect)
+            {
+                ApplySignatureInkEffects(dst, RecolorInk, InkColor, InkDarkness, InkThickness, opMul);
+            }
             // Soft feathered border for Rect/Round/Lasso when FeatherPx > 0 and BgMatch/Normal
-            if (FeatherPx > 0 && BlendMode != ImageBlendMode.AutoKnockout)
+            else if (FeatherPx > 0 && BlendMode != ImageBlendMode.AutoKnockout)
             {
                 ApplyEdgeFeather(dst, FeatherPx);
             }
             return dst;
+        }
+
+        private static void ApplySignatureInkEffects(Bitmap bmp, bool recolorInk, Color inkColor, int inkDarkness, int inkThickness, float opMul)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            int count = w * h;
+            if (count <= 0) return;
+
+            byte[] alphaBuf = new byte[count];
+            byte[] rgbBuf = recolorInk ? null : new byte[count * 3];
+
+            var rect = new Rectangle(0, 0, w, h);
+            BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                int rowBytes = w * 4;
+                byte[] row = new byte[rowBytes];
+                int idx = 0;
+                int rIdx = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
+                    Marshal.Copy(ptr, row, 0, rowBytes);
+                    for (int x = 0; x < rowBytes; x += 4)
+                    {
+                        byte a = row[x + 3];
+                        alphaBuf[idx++] = a;
+                        if (rgbBuf != null)
+                        {
+                            rgbBuf[rIdx++] = row[x];
+                            rgbBuf[rIdx++] = row[x + 1];
+                            rgbBuf[rIdx++] = row[x + 2];
+                        }
+                    }
+                }
+
+                // 1. Morphological Thickness / Thinness ONLY on ink alpha channel (background stays alpha = 0!)
+                if (inkThickness != 0)
+                {
+                    float resScale = Math.Max(1.0f, Math.Max(w, h) / 480f);
+                    int radius = Math.Max(1, Math.Min(6, (int)Math.Round(Math.Abs(inkThickness) * 0.85f * resScale)));
+                    bool dilate = (inkThickness > 0);
+                    byte[] temp = new byte[count];
+                    byte[] morph = new byte[count];
+
+                    // Horizontal pass
+                    for (int y = 0; y < h; y++)
+                    {
+                        int baseOff = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int x0 = Math.Max(0, x - radius);
+                            int x1 = Math.Min(w - 1, x + radius);
+                            byte best = alphaBuf[baseOff + x];
+                            if (dilate)
+                            {
+                                for (int k = x0; k <= x1; k++)
+                                {
+                                    byte v = alphaBuf[baseOff + k];
+                                    if (v > best) best = v;
+                                }
+                            }
+                            else
+                            {
+                                for (int k = x0; k <= x1; k++)
+                                {
+                                    byte v = alphaBuf[baseOff + k];
+                                    if (v < best) best = v;
+                                }
+                            }
+                            temp[baseOff + x] = best;
+                        }
+                    }
+                    // Vertical pass
+                    for (int y = 0; y < h; y++)
+                    {
+                        int y0 = Math.Max(0, y - radius);
+                        int y1 = Math.Min(h - 1, y + radius);
+                        int baseOff = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            byte best = temp[baseOff + x];
+                            if (dilate)
+                            {
+                                for (int k = y0; k <= y1; k++)
+                                {
+                                    byte v = temp[k * w + x];
+                                    if (v > best) best = v;
+                                }
+                            }
+                            else
+                            {
+                                for (int k = y0; k <= y1; k++)
+                                {
+                                    byte v = temp[k * w + x];
+                                    if (v < best) best = v;
+                                }
+                            }
+                            morph[baseOff + x] = best;
+                        }
+                    }
+
+                    // Fill RGB for newly dilated edge pixels from nearest original ink neighbor if not recoloring
+                    if (!recolorInk && dilate)
+                    {
+                        byte[] newRgb = new byte[count * 3];
+                        Array.Copy(rgbBuf, newRgb, rgbBuf.Length);
+                        for (int y = 0; y < h; y++)
+                        {
+                            int baseOff = y * w;
+                            for (int x = 0; x < w; x++)
+                            {
+                                int p = baseOff + x;
+                                if (alphaBuf[p] < 16 && morph[p] >= 16)
+                                {
+                                    int bestA = 0;
+                                    int bestP = p;
+                                    int x0 = Math.Max(0, x - radius), x1 = Math.Min(w - 1, x + radius);
+                                    int y0 = Math.Max(0, y - radius), y1 = Math.Min(h - 1, y + radius);
+                                    for (int ky = y0; ky <= y1; ky++)
+                                    {
+                                        int kOff = ky * w;
+                                        for (int kx = x0; kx <= x1; kx++)
+                                        {
+                                            int kp = kOff + kx;
+                                            if (alphaBuf[kp] > bestA)
+                                            {
+                                                bestA = alphaBuf[kp];
+                                                bestP = kp;
+                                            }
+                                        }
+                                    }
+                                    newRgb[p * 3] = rgbBuf[bestP * 3];
+                                    newRgb[p * 3 + 1] = rgbBuf[bestP * 3 + 1];
+                                    newRgb[p * 3 + 2] = rgbBuf[bestP * 3 + 2];
+                                }
+                            }
+                        }
+                        rgbBuf = newRgb;
+                    }
+                    alphaBuf = morph;
+                }
+
+                // 2. Write back with Darkness (Dark / Halka) curve + Dynamic Ink Color (BG alpha=0 NEVER touched!)
+                double darkGamma = 1.0;
+                double darkAlphaScale = 1.0;
+                if (inkDarkness > 0)
+                {
+                    // Positive = richer, deeper, darker strokes!
+                    double t = Math.Min(100, inkDarkness) / 100.0;
+                    darkGamma = 1.0 - t * 0.68; // 1.0 -> 0.32 (boosts faint strokes heavily toward 255)
+                    darkAlphaScale = 1.0 + t * 0.85;
+                }
+                else if (inkDarkness < 0)
+                {
+                    // Negative = softer, lighter ("Halka") strokes!
+                    double t = Math.Max(-50, inkDarkness) / 50.0; // -1..0
+                    darkAlphaScale = 1.0 + t * 0.65; // 1.0 -> 0.35
+                }
+
+                byte tR = inkColor.R;
+                byte tG = inkColor.G;
+                byte tB = inkColor.B;
+                double shadeMul = (inkDarkness > 0) ? (1.0 - (Math.Min(100, inkDarkness) / 100.0) * 0.35) : 1.0;
+
+                idx = 0;
+                rIdx = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
+                    for (int x = 0; x < rowBytes; x += 4)
+                    {
+                        byte origA = alphaBuf[idx++];
+                        if (origA == 0)
+                        {
+                            row[x] = 0;
+                            row[x + 1] = 0;
+                            row[x + 2] = 0;
+                            row[x + 3] = 0;
+                            rIdx += 3;
+                            continue;
+                        }
+
+                        double aNorm = origA / 255.0;
+                        if (inkDarkness > 0)
+                            aNorm = Math.Pow(aNorm, darkGamma);
+                        aNorm = Math.Max(0.0, Math.Min(1.0, aNorm * darkAlphaScale * opMul));
+                        byte finalA = (byte)Math.Round(aNorm * 255.0);
+
+                        if (recolorInk)
+                        {
+                            // Exact dynamic ink color — BG stayed alpha 0 so page BG is 100% untouched!
+                            row[x] = tB;
+                            row[x + 1] = tG;
+                            row[x + 2] = tR;
+                        }
+                        else
+                        {
+                            row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(rgbBuf[rIdx] * shadeMul)));
+                            row[x + 1] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(rgbBuf[rIdx + 1] * shadeMul)));
+                            row[x + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(rgbBuf[rIdx + 2] * shadeMul)));
+                        }
+                        row[x + 3] = finalA;
+                        rIdx += 3;
+                    }
+                    Marshal.Copy(row, 0, ptr, rowBytes);
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
         }
 
         private static void ApplyEdgeFeather(Bitmap bmp, int featherPx)
@@ -950,6 +1312,56 @@ namespace PdfSplitApp
             }
             catch { isUniformBg = true; }
             return dom;
+        }
+
+        /// <summary>
+        /// Fast heuristic to distinguish scanned/transparent signatures (monochrome/ink strokes on uniform paper)
+        /// from colorful photographs or screenshots.
+        /// </summary>
+        public static bool DetectLikelySignature(Bitmap bmp, Color srcBg, bool isUniformBg)
+        {
+            if (bmp == null || bmp.Width < 12 || bmp.Height < 12) return false;
+            float bgLum = 0.299f * srcBg.R + 0.587f * srcBg.G + 0.114f * srcBg.B;
+            bool transparentBg = false;
+            int stepX = Math.Max(1, bmp.Width / 48);
+            int stepY = Math.Max(1, bmp.Height / 48);
+            int total = 0, transCount = 0, fgCount = 0, inkLikeCount = 0;
+
+            try
+            {
+                for (int y = 0; y < bmp.Height; y += stepY)
+                {
+                    for (int x = 0; x < bmp.Width; x += stepX)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        total++;
+                        if (c.A < 30) { transCount++; continue; }
+                        float dr = c.R - srcBg.R;
+                        float dg = c.G - srcBg.G;
+                        float db = c.B - srcBg.B;
+                        float dist = (float)Math.Sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db);
+                        if (!isUniformBg || dist > 38f)
+                        {
+                            fgCount++;
+                            int maxC = Math.Max(c.R, Math.Max(c.G, c.B));
+                            int minC = Math.Min(c.R, Math.Min(c.G, c.B));
+                            int sat = maxC - minC;
+                            float lum = 0.299f * c.R + 0.587f * c.G + 0.114f * c.B;
+                            // Ink signature strokes are dark/grayscale OR typical blue/red/green ballpoint ink
+                            if (lum < 155f || (sat > 35 && lum < 210f))
+                                inkLikeCount++;
+                        }
+                    }
+                }
+            }
+            catch { return false; }
+
+            if (total == 0) return false;
+            transparentBg = (transCount / (double)total) >= 0.35;
+            if (!transparentBg && (!isUniformBg || bgLum < 165f)) return false;
+            double fgRatio = fgCount / (double)total;
+            double inkRatio = fgCount > 0 ? (inkLikeCount / (double)fgCount) : 0.0;
+            return fgRatio >= 0.005 && fgRatio <= 0.45 && inkRatio >= 0.65;
         }
 
         private static bool ColorClose(Color a, Color b, int tol)
@@ -1428,7 +1840,8 @@ namespace PdfSplitApp
                         bPts.Bottom < sliceVyTop - 4 || bPts.Top > sliceVyBot + 4)
                         continue;
 
-                    if (IsPureAscii(ta.Text))
+                    bool isHandwriting = EmbeddedFontRegistry.IsHandwritingFont(ta.FontFamily);
+                    if (IsPureAscii(ta.Text) && !isHandwriting)
                     {
                         string baseFont = MapToPdfBase14(ta.FontFamily, ta.Bold, ta.Italic);
                         string fName;
@@ -1478,10 +1891,10 @@ namespace PdfSplitApp
                     }
                     else
                     {
-                        // Unicode / Hindi / Devanagari -> crisp 300 DPI transparent raster image with /SMask!
-                        const float SCALE = 3.0f; // 216 DPI crisp vector-like text
-                        int pw = Math.Max(8, (int)Math.Ceiling((bPts.Width + 6f) * SCALE));
-                        int ph = Math.Max(8, (int)Math.Ceiling((bPts.Height + 6f) * SCALE));
+                        // Unicode / Hindi / Devanagari OR Indian Handwriting Font -> crisp high-DPI transparent raster with /SMask!
+                        float scale = EmbeddedFontRegistry.IsHandwritingFont(ta.FontFamily) ? 4.0f : 3.0f; // 288 DPI razor-sharp handwriting!
+                        int pw = Math.Max(8, (int)Math.Ceiling((bPts.Width + 6f) * scale));
+                        int ph = Math.Max(8, (int)Math.Ceiling((bPts.Height + 6f) * scale));
                         using (var tbmp = new Bitmap(pw, ph, PixelFormat.Format32bppArgb))
                         {
                             using (var tg = Graphics.FromImage(tbmp))
@@ -1489,10 +1902,10 @@ namespace PdfSplitApp
                                 tg.Clear(Color.Transparent);
                                 tg.SmoothingMode = SmoothingMode.AntiAlias;
                                 tg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                                using (var fnt = ta.CreateFont(SCALE))
+                                using (var fnt = ta.CreateFont(scale))
                                 using (var br = new SolidBrush(ta.Color))
                                 {
-                                    tg.DrawString(ta.Text, fnt, br, 2f * SCALE, 2f * SCALE, StringFormat.GenericTypographic);
+                                    tg.DrawString(ta.Text, fnt, br, 2f * scale, 2f * scale, StringFormat.GenericTypographic);
                                 }
                             }
                             byte[] rgbZ, alphaZ;
@@ -1506,8 +1919,8 @@ namespace PdfSplitApp
                                 RgbZlib = rgbZ,
                                 AlphaZlib = alphaZ
                             });
-                            double wPts = pw / (double)SCALE;
-                            double hPts = ph / (double)SCALE;
+                            double wPts = pw / (double)scale;
+                            double hPts = ph / (double)scale;
                             double xOut = (ta.XPts - 2f) - sliceVx0;
                             double yOut = sliceVyBot - ((ta.YPts - 2f) + hPts);
                             sb.AppendFormat(CultureInfo.InvariantCulture,
