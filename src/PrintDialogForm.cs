@@ -134,6 +134,8 @@ namespace PdfSplitApp
         private readonly CheckBox _chkGrayscale;
         private readonly CheckBox _chkReverse;
 
+        private readonly GroupBox _grpPages;
+        private readonly GroupBox _grpSizing;
         private readonly RadioButton _rbAll;
         private readonly RadioButton _rbCurrent;
         private readonly RadioButton _rbRange;
@@ -283,6 +285,7 @@ namespace PdfSplitApp
                 Location = new Point(16, 88),
                 Size = new Size(376, 114)
             };
+            _grpPages = grpPages;
             _rbAll = new RadioButton { Text = "All  (" + _items.Count + " pages)", Location = new Point(14, 24), AutoSize = true, Checked = true };
             _rbCurrent = new RadioButton { Text = "Current page  (#" + (_currentItemIndex + 1) + ")", Location = new Point(14, 50), AutoSize = true };
             _rbRange = new RadioButton { Text = "Pages:", Location = new Point(14, 76), AutoSize = true };
@@ -310,6 +313,7 @@ namespace PdfSplitApp
                 Location = new Point(16, 210),
                 Size = new Size(376, 252)
             };
+            _grpSizing = grpSizing;
             _rbFit = new RadioButton { Text = "Fit", Location = new Point(14, 26), AutoSize = true };
             _rbActual = new RadioButton { Text = "Actual size", Location = new Point(14, 52), AutoSize = true };
             _rbShrink = new RadioButton { Text = "Shrink oversized pages", Location = new Point(14, 78), AutoSize = true };
@@ -788,6 +792,7 @@ namespace PdfSplitApp
 
         private void UpdatePreview()
         {
+            if (_isPrinting) return;
             int cnt = _resolvedIndices.Count;
             _btnPrint.Enabled = _cmbPrinter.Items.Count > 0 && cnt > 0;
             _trackPage.Maximum = Math.Max(0, cnt - 1);
@@ -900,6 +905,41 @@ namespace PdfSplitApp
             _settings.Save();
         }
 
+        private void SetPrintingUiState(bool printing)
+        {
+            bool enabled = !printing;
+            _btnPrint.Enabled = enabled && _cmbPrinter.Items.Count > 0 && _resolvedIndices.Count > 0;
+            _btnProps.Enabled = enabled && _cmbPrinter.Items.Count > 0;
+            _cmbPrinter.Enabled = enabled;
+            _cmbPaper.Enabled = enabled;
+            _cmbDarkness.Enabled = enabled;
+            _cmbQuality.Enabled = enabled;
+            _numCopies.Enabled = enabled;
+            _chkGrayscale.Enabled = enabled;
+            _chkReverse.Enabled = enabled;
+            _grpPages.Enabled = enabled;
+            _grpSizing.Enabled = enabled;
+            _trackPage.Enabled = enabled;
+            if (printing)
+            {
+                _btnPrev.Enabled = false;
+                _btnNext.Enabled = false;
+                _btnPrint.Text = "Spooling...";
+                _btnCancel.Text = "Stop";
+                _btnCancel.DialogResult = DialogResult.None;
+            }
+            else
+            {
+                int cnt = _resolvedIndices.Count;
+                _btnPrev.Enabled = _previewPos > 0;
+                _btnNext.Enabled = _previewPos < cnt - 1;
+                _btnPrint.Text = "Print";
+                _btnCancel.DialogResult = DialogResult.Cancel;
+                _btnCancel.Text = "Cancel";
+                _btnCancel.Enabled = true;
+            }
+        }
+
         private void BtnPrint_Click(object sender, EventArgs e)
         {
             if (_isPrinting || _resolvedIndices.Count == 0) return;
@@ -929,15 +969,7 @@ namespace PdfSplitApp
 
             _isPrinting = true;
             _cancelRequested = false;
-            _btnPrint.Enabled = false;
-            _btnPrint.Text = "Spooling...";
-            _btnProps.Enabled = false;
-            _cmbPrinter.Enabled = false;
-            _cmbPaper.Enabled = false;
-            _cmbDarkness.Enabled = false;
-            _cmbQuality.Enabled = false;
-            _btnCancel.Text = "Stop";
-            _btnCancel.DialogResult = DialogResult.None;
+            SetPrintingUiState(true);
             _lblPageCount.Text = string.Format("Preparing 1 of {0}...", totalJobs);
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -1191,16 +1223,21 @@ namespace PdfSplitApp
                 }
                 finally
                 {
+                    bool prefetchFinished = true;
                     if (prefetchDone != null)
                     {
                         try
                         {
-                            bool finished = prefetchDone.WaitOne(5000);
-                            if (finished) prefetchDone.Dispose();
+                            prefetchFinished = prefetchDone.WaitOne(5000);
+                            if (prefetchFinished) prefetchDone.Dispose();
                         }
-                        catch { }
+                        catch { prefetchFinished = false; }
                     }
-                    if (prefetchedBuf != null) { try { prefetchedBuf.Dispose(); } catch { } }
+                    if (prefetchFinished && prefetchedBuf != null)
+                    {
+                        try { prefetchedBuf.Dispose(); } catch { }
+                        prefetchedBuf = null;
+                    }
                     _isPrinting = false;
                     if (!IsDisposed && IsHandleCreated)
                     {
@@ -1209,16 +1246,7 @@ namespace PdfSplitApp
                             BeginInvoke((Action)(() =>
                             {
                                 if (IsDisposed) return;
-                                _btnCancel.DialogResult = DialogResult.Cancel;
-                                _btnCancel.Text = "Cancel";
-                                _btnCancel.Enabled = true;
-                                _btnPrint.Text = "Print";
-                                _btnPrint.Enabled = true;
-                                _btnProps.Enabled = _cmbPrinter.Items.Count > 0;
-                                _cmbPrinter.Enabled = true;
-                                _cmbPaper.Enabled = true;
-                                _cmbDarkness.Enabled = true;
-                                _cmbQuality.Enabled = true;
+                                SetPrintingUiState(false);
 
                                 if (printErr != null)
                                 {

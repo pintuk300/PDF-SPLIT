@@ -5386,18 +5386,27 @@ namespace PdfSplitApp
             double clipW = Math.Max(1.0, sx1 - sx0);
             double clipH = Math.Max(1.0, sy1 - sy0);
 
-            var ann = (pno >= 0 && pno < _loadedPages.Count) ? GetOrCreateState(pno).Annotations : null;
+            PageEditState pageSt;
+            lock (_pageStates)
+            {
+                _pageStates.TryGetValue(pno, out pageSt);
+            }
+            var ann = pageSt != null ? pageSt.Annotations : null;
             bool hasAnn = (ann != null && ann.HasAny);
 
             // FASTEST PATH (Adobe-style): unannotated PDF page -> WinRT lossless BMP -> parallel LUT -> raw bottom-up DIB -> StretchDIBits!
             // Zero PNG encode, zero PNG decode, zero intermediate Bitmap, zero LOH thrashing on 60+ page jobs!
-            if (!lp.IsImage && sd.WinrtDoc != null && !hasAnn)
+            bool haveRawBmp = false;
+            int rawByteLen = 0;
+            if (!lp.IsImage && sd.WinrtDoc != null)
             {
-                int byteLen;
-                if (RenderSliceRawBmpFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1,
-                    targetW, 3800, ref slot.RawBmp, out byteLen))
+                haveRawBmp = RenderSliceRawBmpFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1,
+                    targetW, 3800, ref slot.RawBmp, out rawByteLen);
+                if (!haveRawBmp) return null;
+
+                if (!hasAnn)
                 {
-                    PrintPageBuffer dib = PrintDialogForm.EnhanceRawBmpToDib(slot.RawBmp, byteLen, darknessMode, grayscale, slot);
+                    PrintPageBuffer dib = PrintDialogForm.EnhanceRawBmpToDib(slot.RawBmp, rawByteLen, darknessMode, grayscale, slot);
                     if (dib != null) return dib;
                 }
             }
@@ -5412,11 +5421,7 @@ namespace PdfSplitApp
             }
             else
             {
-                int byteLen;
-                if (!RenderSliceRawBmpFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1,
-                    targetW, 3800, ref slot.RawBmp, out byteLen))
-                    return null;
-                Bitmap sliceBmp = DecodeRawBmpToBitmap(slot.RawBmp, byteLen, false);
+                Bitmap sliceBmp = DecodeRawBmpToBitmap(slot.RawBmp, rawByteLen, false);
                 if (sliceBmp == null) return null;
                 if (hasAnn)
                 {
@@ -5543,6 +5548,7 @@ namespace PdfSplitApp
             SyncCustomOrder();
             var items = new List<GridCardModel>();
             int activeIdx = 0;
+            bool activeFound = false;
 
             foreach (var key in _customOrder)
             {
@@ -5560,8 +5566,11 @@ namespace PdfSplitApp
                 var cr = st.SliceCrops[key.SliceIndex];
                 string tkey = MakeThumbKey(lp, key.SliceIndex, y0, y1, cr);
 
-                if (key.PageIndex == _currentPage && activeIdx == 0)
+                if (!activeFound && key.PageIndex == _currentPage)
+                {
                     activeIdx = items.Count;
+                    activeFound = true;
+                }
 
                 items.Add(new GridCardModel
                 {
