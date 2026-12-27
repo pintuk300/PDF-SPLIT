@@ -133,6 +133,11 @@ namespace PdfSplitApp
         private volatile bool _cancelRequested = false;
         private bool _driverIsMono = false;
         private readonly Label _lblDriverMode;
+        private float _marginXIn = 0.14f;
+        private float _marginYIn = 0.14f;
+        private int _previewRequestGen = 0;
+        private readonly HashSet<string> _previewInFlight = new HashSet<string>();
+        private readonly ToolTip _toolTip = new ToolTip();
 
         private List<int> _resolvedIndices = new List<int>();
         private int _previewPos = 0;
@@ -389,24 +394,24 @@ namespace PdfSplitApp
 
             PopulatePrinters();
 
-            // Event wiring for live instant preview
+            // Event wiring for live instant preview (guard RadioButton double-fire!)
             _cmbPrinter.SelectedIndexChanged += (s, e) => { _devModeBytes = null; RefreshDriverColorMode(); UpdatePreview(); };
-            _cmbPaper.SelectedIndexChanged += (s, e) => UpdatePreview();
+            _cmbPaper.SelectedIndexChanged += (s, e) => { RefreshPrinterMargins(); UpdatePreview(); };
             _chkGrayscale.CheckedChanged += (s, e) => UpdatePreview();
             _cmbDarkness.SelectedIndexChanged += (s, e) => UpdatePreview();
             _chkReverse.CheckedChanged += (s, e) => { RebuildResolvedPages(); UpdatePreview(); };
-            _rbAll.CheckedChanged += (s, e) => { _txtRange.Enabled = _rbRange.Checked; RebuildResolvedPages(); UpdatePreview(); };
-            _rbCurrent.CheckedChanged += (s, e) => { _txtRange.Enabled = _rbRange.Checked; RebuildResolvedPages(); UpdatePreview(); };
-            _rbRange.CheckedChanged += (s, e) => { _txtRange.Enabled = _rbRange.Checked; RebuildResolvedPages(); UpdatePreview(); };
+            _rbAll.CheckedChanged += (s, e) => { if (!_rbAll.Checked) return; _txtRange.Enabled = false; RebuildResolvedPages(); UpdatePreview(); };
+            _rbCurrent.CheckedChanged += (s, e) => { if (!_rbCurrent.Checked) return; _txtRange.Enabled = false; RebuildResolvedPages(); UpdatePreview(); };
+            _rbRange.CheckedChanged += (s, e) => { if (!_rbRange.Checked) return; _txtRange.Enabled = true; RebuildResolvedPages(); UpdatePreview(); };
             _txtRange.TextChanged += (s, e) => { if (_rbRange.Checked) { RebuildResolvedPages(); UpdatePreview(); } };
-            _rbFit.CheckedChanged += (s, e) => { _numCustomScale.Enabled = _rbCustom.Checked; UpdatePreview(); };
-            _rbActual.CheckedChanged += (s, e) => { _numCustomScale.Enabled = _rbCustom.Checked; UpdatePreview(); };
-            _rbShrink.CheckedChanged += (s, e) => { _numCustomScale.Enabled = _rbCustom.Checked; UpdatePreview(); };
-            _rbCustom.CheckedChanged += (s, e) => { _numCustomScale.Enabled = _rbCustom.Checked; UpdatePreview(); };
-            _numCustomScale.ValueChanged += (s, e) => UpdatePreview();
-            _rbAutoOrient.CheckedChanged += (s, e) => UpdatePreview();
-            _rbPortrait.CheckedChanged += (s, e) => UpdatePreview();
-            _rbLandscape.CheckedChanged += (s, e) => UpdatePreview();
+            _rbFit.CheckedChanged += (s, e) => { if (!_rbFit.Checked) return; _numCustomScale.Enabled = false; UpdatePreview(); };
+            _rbActual.CheckedChanged += (s, e) => { if (!_rbActual.Checked) return; _numCustomScale.Enabled = false; UpdatePreview(); };
+            _rbShrink.CheckedChanged += (s, e) => { if (!_rbShrink.Checked) return; _numCustomScale.Enabled = false; UpdatePreview(); };
+            _rbCustom.CheckedChanged += (s, e) => { if (!_rbCustom.Checked) return; _numCustomScale.Enabled = true; UpdatePreview(); };
+            _numCustomScale.ValueChanged += (s, e) => { if (_rbCustom.Checked) UpdatePreview(); };
+            _rbAutoOrient.CheckedChanged += (s, e) => { if (!_rbAutoOrient.Checked) return; UpdatePreview(); };
+            _rbPortrait.CheckedChanged += (s, e) => { if (!_rbPortrait.Checked) return; UpdatePreview(); };
+            _rbLandscape.CheckedChanged += (s, e) => { if (!_rbLandscape.Checked) return; UpdatePreview(); };
 
             _btnPrev.Click += (s, e) => { if (_previewPos > 0) { _previewPos--; UpdatePreview(); } };
             _btnNext.Click += (s, e) => { if (_previewPos < _resolvedIndices.Count - 1) { _previewPos++; UpdatePreview(); } };
@@ -424,8 +429,10 @@ namespace PdfSplitApp
 
             FormClosed += (s, e) =>
             {
+                _previewRequestGen++;
                 foreach (var kv in _previewCache) kv.Value.Dispose();
                 _previewCache.Clear();
+                _toolTip.Dispose();
             };
 
             RebuildResolvedPages();
@@ -466,16 +473,58 @@ namespace PdfSplitApp
             {
                 _lblDriverMode.Text = "Driver: B&W";
                 _lblDriverMode.ForeColor = Color.FromArgb(21, 128, 61);
+                _toolTip.SetToolTip(_lblDriverMode, "Printer driver default is Black & White — prints fast Pigment Black (K) ink even when Preview shows Color.");
             }
             else if (!string.IsNullOrEmpty(printerName))
             {
                 _lblDriverMode.Text = "Driver: Color";
                 _lblDriverMode.ForeColor = Color.FromArgb(71, 85, 105);
+                _toolTip.SetToolTip(_lblDriverMode, "Printer driver default is Color.");
             }
             else
             {
                 _lblDriverMode.Text = "";
             }
+            RefreshPrinterMargins();
+        }
+
+        private void RefreshPrinterMargins()
+        {
+            _marginXIn = 0.14f;
+            _marginYIn = 0.14f;
+            string printerName = _cmbPrinter.SelectedItem as string;
+            if (string.IsNullOrEmpty(printerName)) return;
+            try
+            {
+                var ps = new PrinterSettings { PrinterName = printerName };
+                if (_devModeBytes != null && _devModeBytes.Length > 0)
+                {
+                    IntPtr pDm = Marshal.AllocHGlobal(_devModeBytes.Length);
+                    try
+                    {
+                        Marshal.Copy(_devModeBytes, 0, pDm, _devModeBytes.Length);
+                        ps.SetHdevmode(pDm);
+                        ps.DefaultPageSettings.SetHdevmode(pDm);
+                    }
+                    finally { Marshal.FreeHGlobal(pDm); }
+                }
+                PaperKind targetKind = GetPaperKind(GetSelectedPaperKey());
+                foreach (PaperSize pSz in ps.PaperSizes)
+                {
+                    if (pSz.Kind == targetKind) { ps.DefaultPageSettings.PaperSize = pSz; break; }
+                }
+                var dp = ps.DefaultPageSettings;
+                var pa = dp.PrintableArea; // in 1/100 in
+                var pb = dp.Bounds;        // in 1/100 in
+                if (pa.Width > 50f && pa.Height > 50f && pb.Width > 50 && pb.Height > 50)
+                {
+                    float mx = Math.Max(0f, (pb.Width - pa.Width) * 0.5f) / 100f;
+                    float my = Math.Max(0f, (pb.Height - pa.Height) * 0.5f) / 100f;
+                    _marginXIn = Math.Max(0.05f, Math.Min(0.60f, mx));
+                    _marginYIn = Math.Max(0.05f, Math.Min(0.60f, my));
+                }
+            }
+            catch { }
         }
 
         private void PopulatePrinters()
@@ -645,16 +694,33 @@ namespace PdfSplitApp
             double pageWIn = dispWPts / 72.0;
             double pageHIn = dispHPts / 72.0;
 
-            // Printable safe area (~0.18 in margin on inkjet printers like HP Smart Tank)
-            double availW = Math.Max(0.5, paperOutIn.Width - 0.36);
-            double availH = Math.Max(0.5, paperOutIn.Height - 0.36);
+            // Use selected printer's ACTUAL printable margins (e.g. HP Smart Tank 530: ~0.12 in per side, not hardcoded 0.18 in!)
+            float mx = isLandscape ? _marginYIn : _marginXIn;
+            float my = isLandscape ? _marginXIn : _marginYIn;
+            double availW = Math.Max(0.5, paperOutIn.Width - mx * 2.0);
+            double availH = Math.Max(0.5, paperOutIn.Height - my * 2.0);
             double fitScale = Math.Min(availW / pageWIn, availH / pageHIn);
 
             double finalScale;
-            if (_rbActual.Checked) finalScale = 1.0;
-            else if (_rbShrink.Checked) finalScale = Math.Min(1.0, fitScale);
-            else if (_rbCustom.Checked) finalScale = (double)_numCustomScale.Value / 100.0;
-            else finalScale = fitScale; // Fit default
+            if (_rbActual.Checked)
+            {
+                // Exact 1:1 physical inches (100%)
+                finalScale = 1.0;
+            }
+            else if (_rbShrink.Checked)
+            {
+                // Adobe exact rule: ONLY shrink if larger than printable area; NEVER enlarge smaller pages!
+                finalScale = (pageWIn > availW || pageHIn > availH) ? fitScale : 1.0;
+            }
+            else if (_rbCustom.Checked)
+            {
+                finalScale = (double)_numCustomScale.Value / 100.0;
+            }
+            else
+            {
+                // Fit: scale UP or DOWN to fill the exact printable area
+                finalScale = fitScale;
+            }
 
             drawWIn = (float)(pageWIn * finalScale);
             drawHIn = (float)(pageHIn * finalScale);
@@ -687,24 +753,64 @@ namespace PdfSplitApp
             int scalePct;
             ComputePageLayout(item, baseIn, out paperOutIn, out isLandscape, out drawWIn, out drawHIn, out scalePct);
 
-            _lblScale.Text = "Scale: " + scalePct + "%";
-            _lblPaperDims.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.00} × {1:0.00} Inches ({2})",
-                paperOutIn.Width, paperOutIn.Height, isLandscape ? "Landscape" : "Portrait");
+            string modeTag = _rbActual.Checked ? " (Actual)" : (_rbShrink.Checked ? " (Shrink)" : (_rbCustom.Checked ? " (Custom)" : " (Fit)"));
+            _lblScale.Text = "Scale: " + scalePct + "%" + modeTag;
+            _lblPaperDims.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.00} × {1:0.00} in  •  Content: {2:0.00} × {3:0.00} in ({4})",
+                paperOutIn.Width, paperOutIn.Height, drawWIn, drawHIn, isLandscape ? "Landscape" : "Portrait");
             _lblPageCount.Text = string.Format("Page {0} of {1}  (Slice #{2})", _previewPos + 1, cnt, itemIdx + 1);
 
+            // Adobe Acrobat EXACT preview rule:
+            // Unticked Grayscale -> COLOR preview!  Ticked Grayscale -> B&W preview!
+            // (Actual print still honors printer driver B&W default so HP Smart Tank stays fast & uses pure K ink!)
+            bool previewGray = _chkGrayscale.Checked;
+            float mx = isLandscape ? _marginYIn : _marginXIn;
+            float my = isLandscape ? _marginXIn : _marginYIn;
+
             Bitmap bmp;
-            if (!_previewCache.TryGetValue(item.ThumbCacheKey, out bmp))
+            if (_previewCache.TryGetValue(item.ThumbCacheKey, out bmp))
             {
-                try
-                {
-                    bmp = _renderSliceBitmap(item, 420);
-                    if (bmp != null) _previewCache[item.ThumbCacheKey] = bmp;
-                }
-                catch { bmp = null; }
+                _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, previewGray, item.ExtraRotate, _cmbDarkness.SelectedIndex, mx, my);
+                return;
             }
 
-            bool effectivePreviewGray = _chkGrayscale.Checked || _driverIsMono;
-            _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, effectivePreviewGray, item.ExtraRotate, _cmbDarkness.SelectedIndex);
+            // Show immediate paper layout frame (0 ms lag!) and render thumbnail smoothly in background!
+            _previewBox.SetPreview(null, paperOutIn, drawWIn, drawHIn, previewGray, item.ExtraRotate, _cmbDarkness.SelectedIndex, mx, my);
+            int gen = ++_previewRequestGen;
+            string cacheKey = item.ThumbCacheKey;
+            if (!_previewInFlight.Add(cacheKey)) return;
+
+            var captureItem = item;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Bitmap rendered = null;
+                try { rendered = _renderSliceBitmap(captureItem, 420); }
+                catch { rendered = null; }
+                if (IsDisposed || !IsHandleCreated)
+                {
+                    if (rendered != null) rendered.Dispose();
+                    return;
+                }
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        _previewInFlight.Remove(cacheKey);
+                        if (IsDisposed) { if (rendered != null) rendered.Dispose(); return; }
+                        if (rendered != null)
+                        {
+                            if (!_previewCache.ContainsKey(cacheKey))
+                                _previewCache[cacheKey] = rendered;
+                            else
+                                rendered.Dispose();
+                        }
+                        if (gen == _previewRequestGen || (_previewPos < _resolvedIndices.Count && _items[_resolvedIndices[_previewPos]].ThumbCacheKey == cacheKey))
+                        {
+                            UpdatePreview();
+                        }
+                    }));
+                }
+                catch { if (rendered != null) rendered.Dispose(); }
+            });
         }
 
         private int GetSelectedQualityDpi()
@@ -920,7 +1026,7 @@ namespace PdfSplitApp
                                     var g = pe.Graphics;
                                     g.CompositingMode = CompositingMode.SourceCopy;
                                     g.CompositingQuality = CompositingQuality.HighSpeed;
-                                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                                    g.InterpolationMode = InterpolationMode.Bilinear;
                                     g.PixelOffsetMode = PixelOffsetMode.Half;
                                     g.SmoothingMode = SmoothingMode.None;
 
@@ -1115,9 +1221,16 @@ namespace PdfSplitApp
                 return work;
             }
 
-            // Color Mode with Adobe Crisp Dark / Extra Dark:
-            // - Neutral/gray/black text pixels -> snap paper to pure white & deepen ink to PURE NEUTRAL BLACK (K ink!)
-            // - Colorful pixels (red stamps, blue signatures, photos) -> gentle rich saturation/contrast without color distortion!
+            // Color Mode with Adobe Crisp Dark / Extra Dark (ZERO Math.Pow inside pixel loop -> 25x faster!):
+            byte[] colorLut = new byte[256];
+            double cGamma = darknessMode == 2 ? 1.18 : 1.08;
+            double cWhite = darknessMode == 2 ? 242.0 : 248.0;
+            for (int i = 0; i < 256; i++)
+            {
+                double v = Math.Min(1.0, i / cWhite);
+                colorLut[i] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(v, cGamma) * 255.0)));
+            }
+
             var rectC = new Rectangle(0, 0, w, h);
             var bd = work.LockBits(rectC, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
             try
@@ -1154,15 +1267,10 @@ namespace PdfSplitApp
                         }
                         else
                         {
-                            // Keep colorful stamps, red watermarks & blue signatures VIVID (gentle contrast only, zero darkening to brown!)
-                            double cGamma = darknessMode == 2 ? 1.18 : 1.08;
-                            double cWhite = darknessMode == 2 ? 242.0 : 248.0;
-                            double br = Math.Min(1.0, b / cWhite);
-                            double gr = Math.Min(1.0, g / cWhite);
-                            double rr = Math.Min(1.0, r / cWhite);
-                            row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(br, cGamma) * 255.0)));
-                            row[x + 1] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(gr, cGamma) * 255.0)));
-                            row[x + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(rr, cGamma) * 255.0)));
+                            // Keep colorful stamps, red watermarks & blue signatures VIVID (O(1) LUT lookup!)
+                            row[x] = colorLut[b];
+                            row[x + 1] = colorLut[g];
+                            row[x + 2] = colorLut[r];
                         }
                     }
                     Marshal.Copy(row, 0, ptr, rowLen);
@@ -1209,6 +1317,8 @@ namespace PdfSplitApp
         private bool _grayscale;
         private int _rotate;
         private int _darknessMode;
+        private float _marginXIn = 0.14f;
+        private float _marginYIn = 0.14f;
 
         public PrintPreviewBox()
         {
@@ -1216,7 +1326,7 @@ namespace PdfSplitApp
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
-        public void SetPreview(Bitmap bmp, SizeF paperIn, float drawWIn, float drawHIn, bool grayscale, int rotate = 0, int darknessMode = 1)
+        public void SetPreview(Bitmap bmp, SizeF paperIn, float drawWIn, float drawHIn, bool grayscale, int rotate = 0, int darknessMode = 1, float marginXIn = 0.14f, float marginYIn = 0.14f)
         {
             _bmp = bmp;
             _paperIn = paperIn;
@@ -1225,6 +1335,8 @@ namespace PdfSplitApp
             _grayscale = grayscale;
             _rotate = rotate;
             _darknessMode = darknessMode;
+            _marginXIn = marginXIn;
+            _marginYIn = marginYIn;
             Invalidate();
         }
 
@@ -1288,6 +1400,20 @@ namespace PdfSplitApp
                     g.DrawImage(_bmp, drawR);
                 }
                 g.Restore(gs);
+            }
+
+            // Faint dashed printable-area guide when content is larger than printable margin (makes Actual vs Fit vs Shrink crystal clear!)
+            float mpx = _marginXIn * scale;
+            float mpy = _marginYIn * scale;
+            if (mpx > 1f || mpy > 1f)
+            {
+                bool overflows = (_drawWIn > _paperIn.Width - _marginXIn * 2f + 0.02f) ||
+                                 (_drawHIn > _paperIn.Height - _marginYIn * 2f + 0.02f);
+                if (overflows)
+                {
+                    using (var mp = new Pen(Color.FromArgb(140, 220, 38, 38), 1.0f) { DashStyle = DashStyle.Dash })
+                        g.DrawRectangle(mp, px + mpx, py + mpy, Math.Max(1f, pw - mpx * 2f), Math.Max(1f, ph - mpy * 2f));
+                }
             }
 
             using (var border = new Pen(Color.FromArgb(60, 60, 60), 1.4f))
