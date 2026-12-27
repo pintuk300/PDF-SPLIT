@@ -1353,6 +1353,201 @@ namespace PdfSplitApp
     public static class PdfLosslessSplitter
     {
         private static readonly Encoding Latin1 = Encoding.GetEncoding(28591);
+        private static readonly byte[] JpxAsciiBytes = Encoding.ASCII.GetBytes("JPXDecode");
+
+        /// <summary>
+        /// Ultra-fast raw byte check to skip async preview optimization for PDFs without JPEG 2000 images.
+        /// </summary>
+        public static bool MightContainJpx(byte[] pdfBytes)
+        {
+            if (pdfBytes == null || pdfBytes.Length < 16) return false;
+            int lim = pdfBytes.Length - JpxAsciiBytes.Length;
+            byte first = JpxAsciiBytes[0];
+            for (int i = 0; i <= lim; i++)
+            {
+                if (pdfBytes[i] != first) continue;
+                bool match = true;
+                for (int j = 1; j < JpxAsciiBytes.Length; j++)
+                {
+                    if (pdfBytes[i + j] != JpxAsciiBytes[j]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        private static bool IsPureJpxFilter(PdfDocumentReader reader, PdfDict dict)
+        {
+            if (dict == null) return false;
+            PdfVal flt = reader.Resolve(dict.Get("Filter"));
+            if (flt is PdfName) return ((PdfName)flt).Name == "JPXDecode";
+            if (flt is PdfArray)
+            {
+                var fa = (PdfArray)flt;
+                if (fa.Count == 1)
+                {
+                    var fn = reader.Resolve(fa[0]) as PdfName;
+                    return fn != null && fn.Name == "JPXDecode";
+                }
+            }
+            return false;
+        }
+
+        private static ImageCodecInfo _cachedJpegCodec;
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (_cachedJpegCodec != null) return _cachedJpegCodec;
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.FormatID == ImageFormat.Jpeg.Guid)
+                {
+                    _cachedJpegCodec = c;
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        private static byte[] EncodeRgb24AsJpeg(byte[] rgb, int w, int h, long quality)
+        {
+            var codec = GetJpegCodec();
+            if (codec == null) return null;
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            {
+                var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int rowBytes = w * 3;
+                    int stride = bd.Stride;
+                    byte[] row = new byte[rowBytes];
+                    for (int y = 0; y < h; y++)
+                    {
+                        int sp = y * rowBytes;
+                        for (int x = 0; x < rowBytes; x += 3)
+                        {
+                            row[x]     = rgb[sp + x + 2]; // B
+                            row[x + 1] = rgb[sp + x + 1]; // G
+                            row[x + 2] = rgb[sp + x];     // R
+                        }
+                        Marshal.Copy(row, 0, new IntPtr(bd.Scan0.ToInt64() + (long)y * stride), rowBytes);
+                    }
+                }
+                finally { bmp.UnlockBits(bd); }
+
+                using (var ep = new EncoderParameters(1))
+                using (var ms = new MemoryStream())
+                {
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                    bmp.Save(ms, codec, ep);
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Builds an in-memory fast-preview copy of a PDF by transcoding /JPXDecode (JPEG 2000) images
+        /// using FastJpxDecoder into WinRT-native /DCTDecode (large opaque DeviceRGB scans) or
+        /// lossless /FlateDecode (Indexed, grayscale, SMask, Decode, or small logos).
+        /// Original PDF bytes remain 100% untouched for lossless saving/splitting.
+        /// Returns null when no /JPXDecode images are transcoded.
+        /// </summary>
+        public static byte[] BuildFastPreviewPdf(PdfDocumentReader reader, out int transcodedCount, Action<int, int> onProgress)
+        {
+            transcodedCount = 0;
+            if (reader == null || reader.Trailer == null) return null;
+            var rootRef = reader.Trailer.Get("Root") as PdfRef;
+            if (rootRef == null) return null;
+
+            var jpxIds = new List<int>();
+            foreach (int id in reader.GetXRefObjectNumbers())
+            {
+                var stm = reader.GetObject(id) as PdfStream;
+                if (stm == null) continue;
+                var sub = reader.Resolve(stm.Dict.Get("Subtype")) as PdfName;
+                if (sub == null || sub.Name != "Image") continue;
+                if (!IsPureJpxFilter(reader, stm.Dict)) continue;
+                jpxIds.Add(id);
+            }
+            if (jpxIds.Count == 0) return null;
+            jpxIds.Sort();
+
+            var overrides = new Dictionary<int, PdfStream>();
+            int total = jpxIds.Count;
+            for (int i = 0; i < total; i++)
+            {
+                if (onProgress != null) onProgress(i, total);
+                int id = jpxIds[i];
+                var stm = reader.GetObject(id) as PdfStream;
+                if (stm == null) continue;
+
+                FastJpxDecoder.DecodedImage img;
+                if (!FastJpxDecoder.TryDecode(stm.RawData, out img)) continue;
+
+                var csVal = reader.Resolve(stm.Dict.Get("ColorSpace"));
+                var csName = csVal as PdfName;
+                bool isPlainDeviceRgb = (csName != null && csName.Name == "DeviceRGB");
+                bool isPlainDeviceGray = (csName != null && csName.Name == "DeviceGray");
+                bool hasSMask = stm.Dict.ContainsKey("SMask");
+                bool hasMask = stm.Dict.ContainsKey("Mask");
+                bool hasDecode = stm.Dict.ContainsKey("Decode");
+                var imgMaskVal = reader.Resolve(stm.Dict.Get("ImageMask")) as PdfBool;
+                bool isImageMask = (imgMaskVal != null && imgMaskVal.Value);
+
+                // Safe JPEG path only for large opaque plain DeviceRGB scans; everything else is 100% lossless FlateDecode!
+                bool useJpeg = (img.Components == 3 && isPlainDeviceRgb && !hasSMask && !hasMask && !hasDecode && !isImageMask &&
+                                (long)img.Width * img.Height > 256L * 256L);
+
+                byte[] newData = null;
+                string newFilter = null;
+                if (useJpeg)
+                {
+                    newData = EncodeRgb24AsJpeg(img.Pixels, img.Width, img.Height, 92L);
+                    if (newData != null) newFilter = "DCTDecode";
+                }
+                if (newData == null)
+                {
+                    // Skip implicit-JP2-colorspace images when PDF omits /ColorSpace and components==3 without DeviceRGB
+                    if (csVal == null && img.Components == 3) continue;
+                    if (img.Components == 1 || isPlainDeviceRgb || (csVal != null && !isPlainDeviceGray && img.Components == 3))
+                    {
+                        newData = PdfObjectWriter.CompressZlibStatic(img.Pixels);
+                        newFilter = "FlateDecode";
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+
+                var newDict = new PdfDict();
+                foreach (var k in stm.Dict.Order)
+                {
+                    if (k == "Filter" || k == "DecodeParms" || k == "Length") continue;
+                    newDict.Set(k, stm.Dict.Get(k));
+                }
+                newDict.Set("Width", new PdfNum(img.Width));
+                newDict.Set("Height", new PdfNum(img.Height));
+                newDict.Set("BitsPerComponent", new PdfNum(8));
+                newDict.Set("Filter", new PdfName(newFilter));
+                newDict.Set("Length", new PdfNum(newData.Length));
+                overrides[id] = new PdfStream(newDict, newData);
+            }
+            if (onProgress != null) onProgress(total, total);
+            if (overrides.Count == 0) return null;
+
+            var writer = new PdfObjectWriter(reader);
+            writer.StreamOverrides = overrides;
+            var newRootRef = writer.CloneValue(rootRef) as PdfRef;
+            if (newRootRef == null) return null;
+
+            transcodedCount = overrides.Count;
+            using (var ms = new MemoryStream())
+            {
+                string ver = string.IsNullOrEmpty(reader.HeaderVersion) ? "1.4" : reader.HeaderVersion;
+                writer.WriteToStream(ms, newRootRef.ObjNum, ver);
+                return ms.ToArray();
+            }
+        }
 
         public static byte[] BuildSinglePageTiledPreview(string inputPath, int pageIndex, double tileHeightPts, out List<double[]> tileRanges)
         {
@@ -2788,6 +2983,7 @@ namespace PdfSplitApp
             private readonly SHA256 _sha = SHA256.Create();
             public PdfCompressPreset CompressPreset = PdfCompressPreset.None;
             public PdfCompressCustomOptions CustomCompressOpts = null;
+            public Dictionary<int, PdfStream> StreamOverrides = null;
 
             public PdfObjectWriter(PdfDocumentReader reader)
             {
@@ -2843,6 +3039,17 @@ namespace PdfSplitApp
                     newId = ReserveId();
                     _objMap[oldId] = newId;
                     PdfVal target = _reader.GetObject(oldId);
+                    if (StreamOverrides != null && target is PdfStream)
+                    {
+                        PdfStream ov;
+                        if (StreamOverrides.TryGetValue(oldId, out ov))
+                        {
+                            var ovDict = (PdfDict)CloneValue(ov.Dict);
+                            ovDict.Set("Length", new PdfNum(ov.RawData.Length));
+                            SetObject(newId, new PdfStream(ovDict, ov.RawData));
+                            return new PdfRef(newId, 0);
+                        }
+                    }
                     if (CompressPreset != PdfCompressPreset.None && target is PdfStream)
                     {
                         var origStm = (PdfStream)target;

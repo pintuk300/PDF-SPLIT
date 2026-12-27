@@ -20,6 +20,7 @@ $refs = @(
 
 $outExe = Join-Path $PSScriptRoot "PDF_SPLIT_APP.exe"
 $sources = @(
+    (Join-Path $PSScriptRoot "src\FastJpxDecoder.cs"),
     (Join-Path $PSScriptRoot "src\PdfAnnotations.cs"),
     (Join-Path $PSScriptRoot "src\AnnotControls.cs"),
     (Join-Path $PSScriptRoot "src\PdfLosslessSplitter.cs"),

@@ -236,6 +236,7 @@ namespace PdfSplitApp
         public bool IsImage;
         public bool WasEncrypted;
         public byte[] RawBytes;
+        public byte[] PreviewBytes; // non-null only when JPX preview transcode exists AND doc has a tall (>1800pt) page
         public PdfDocument WinrtDoc;
         public InMemoryRandomAccessStream BackingStream;
         public bool IsJpeg;
@@ -262,6 +263,7 @@ namespace PdfSplitApp
                 ThumbBmp = null;
             }
             RawBytes = null;
+            PreviewBytes = null;
         }
     }
 
@@ -3175,6 +3177,11 @@ namespace PdfSplitApp
 
         private SourceDocument LoadPdfSourceDoc(string path, int docId, out List<PdfPageInfo> parsedPages)
         {
+            return LoadPdfSourceDoc(path, docId, out parsedPages, null);
+        }
+
+        private SourceDocument LoadPdfSourceDoc(string path, int docId, out List<PdfPageInfo> parsedPages, Action<int, int> onOptimizeProgress)
+        {
             byte[] bytes = File.ReadAllBytes(path);
             var reader = new PdfDocumentReader(bytes);
             bool wasEncrypted = false;
@@ -3188,8 +3195,29 @@ namespace PdfSplitApp
             if (parsedPages.Count == 0)
                 throw new InvalidOperationException("PDF me koi page nahi mila: " + Path.GetFileName(path));
 
+            // Keep RawBytes 100% original/lossless for saving/splitting/compression.
+            // Build an in-memory fast-preview copy ONLY if the PDF contains /JPXDecode (JPEG 2000) images,
+            // because WinRT Windows.Data.Pdf decodes JPX ~25-100x slower under a process-global mutex.
+            int transcodedJpx = 0;
+            byte[] previewBytes = null;
+            try
+            {
+                previewBytes = PdfLosslessSplitter.BuildFastPreviewPdf(reader, out transcodedJpx, onOptimizeProgress);
+            }
+            catch
+            {
+                previewBytes = null;
+                transcodedJpx = 0;
+            }
+
+            bool hasTallPage = false;
+            for (int i = 0; i < parsedPages.Count; i++)
+            {
+                if (parsedPages[i].VisualHeightPts > TALL_PAGE_THRESHOLD_PTS) { hasTallPage = true; break; }
+            }
+
             // Load WinRT PdfDocument from in-memory stream so ZERO file lock on disk!
-            var ras = BytesToRas(bytes);
+            var ras = BytesToRas(previewBytes ?? bytes);
             PdfDocument wdoc = null;
             try
             {
@@ -3198,7 +3226,15 @@ namespace PdfSplitApp
             catch
             {
                 ras.Dispose();
-                throw;
+                if (previewBytes != null)
+                {
+                    // Defensive fallback to original unmodified PDF bytes if preview load ever fails
+                    previewBytes = null;
+                    ras = BytesToRas(bytes);
+                    try { wdoc = WinRtSync.Await(PdfDocument.LoadFromStreamAsync(ras)); }
+                    catch { ras.Dispose(); throw; }
+                }
+                else throw;
             }
 
             return new SourceDocument
@@ -3210,6 +3246,7 @@ namespace PdfSplitApp
                 IsImage = false,
                 WasEncrypted = wasEncrypted,
                 RawBytes = bytes,
+                PreviewBytes = (hasTallPage && previewBytes != null) ? previewBytes : null,
                 WinrtDoc = wdoc,
                 BackingStream = ras
             };
@@ -3451,70 +3488,221 @@ namespace PdfSplitApp
             OpenFilesAsNewDocument(new[] { path });
         }
 
+        private static bool FileMightContainJpx(string path)
+        {
+            try
+            {
+                if (!File.Exists(path) || !path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) return false;
+                byte[] needle = System.Text.Encoding.ASCII.GetBytes("JPXDecode");
+                byte[] buf = new byte[65536];
+                int overlap = needle.Length - 1;
+                byte[] tail = new byte[overlap];
+                int tailLen = 0;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+                {
+                    int read;
+                    while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        for (int i = 0; i <= read - needle.Length; i++)
+                        {
+                            if (buf[i] != needle[0]) continue;
+                            bool ok = true;
+                            for (int j = 1; j < needle.Length; j++)
+                                if (buf[i + j] != needle[j]) { ok = false; break; }
+                            if (ok) return true;
+                        }
+                        if (tailLen > 0)
+                        {
+                            for (int start = 0; start < tailLen; start++)
+                            {
+                                bool ok = true;
+                                for (int j = 0; j < needle.Length; j++)
+                                {
+                                    int pos = start + j;
+                                    byte b = pos < tailLen ? tail[pos] : (pos - tailLen < read ? buf[pos - tailLen] : (byte)0);
+                                    if (b != needle[j]) { ok = false; break; }
+                                }
+                                if (ok) return true;
+                            }
+                        }
+                        tailLen = Math.Min(overlap, read);
+                        System.Buffer.BlockCopy(buf, read - tailLen, tail, 0, tailLen);
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void OpenFilesAsNewDocument(string[] paths)
         {
             if (_processing || paths == null || paths.Length == 0) return;
+
+            bool anyJpx = false;
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (FileMightContainJpx(paths[i])) { anyJpx = true; break; }
+            }
+
+            if (anyJpx)
+            {
+                _processing = true;
+                Cursor = Cursors.WaitCursor;
+                SetStatus("Optimizing PDF images for fast viewing...", Color.FromArgb(29, 78, 216));
+                UpdateUiState();
+                string[] pathCopy = (string[])paths.Clone();
+                int lastTick = 0;
+                Action<int, int> onProg = (done, total) =>
+                {
+                    int now = Environment.TickCount;
+                    if (done < total && now - lastTick < 100) return;
+                    lastTick = now;
+                    if (IsDisposed) return;
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (!IsDisposed && _processing)
+                                SetStatus(string.Format(CultureInfo.InvariantCulture,
+                                    "Optimizing PDF images for fast viewing ({0}/{1})...", done, total),
+                                    Color.FromArgb(29, 78, 216));
+                        }));
+                    }
+                    catch { }
+                };
+
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    List<SourceDocument> newDocs;
+                    List<LoadedPage> newPages;
+                    List<string> errors;
+                    int nextId;
+                    string firstValidPath;
+                    Exception fatal = null;
+                    try
+                    {
+                        LoadNewDocumentBatch(pathCopy, onProg, out newDocs, out newPages, out errors, out nextId, out firstValidPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        newDocs = null; newPages = null; errors = null; nextId = 1; firstValidPath = null;
+                        fatal = ex;
+                    }
+                    if (!IsDisposed)
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            _processing = false;
+                            Cursor = Cursors.Default;
+                            if (IsDisposed)
+                            {
+                                if (newDocs != null) foreach (var d in newDocs) d.Dispose();
+                                return;
+                            }
+                            if (fatal != null)
+                            {
+                                MessageBox.Show(this, "File open nahi ho saki:\n\n" + fatal.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                SetStatus("Open failed", Color.FromArgb(185, 28, 28));
+                                UpdateUiState();
+                                return;
+                            }
+                            ApplyOpenedDocument(pathCopy.Length, newDocs, newPages, errors, nextId, firstValidPath);
+                        }));
+                    }
+                });
+                return;
+            }
+
             Cursor = Cursors.WaitCursor;
             SetStatus("Loading " + paths.Length + " file(s)...", Color.FromArgb(29, 78, 216));
             try
             {
-                var newDocs = new List<SourceDocument>();
-                var newPages = new List<LoadedPage>();
-                var errors = new List<string>();
-                int tempId = 1;
-                string firstValidPath = null;
+                List<SourceDocument> newDocs;
+                List<LoadedPage> newPages;
+                List<string> errors;
+                int nextId;
+                string firstValidPath;
+                LoadNewDocumentBatch(paths, null, out newDocs, out newPages, out errors, out nextId, out firstValidPath);
+                ApplyOpenedDocument(paths.Length, newDocs, newPages, errors, nextId, firstValidPath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "File open nahi ho saki:\n\n" + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                SetStatus("Open failed", Color.FromArgb(185, 28, 28));
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+                UpdateUiState();
+            }
+        }
 
-                foreach (string path in paths)
+        private void LoadNewDocumentBatch(string[] paths, Action<int, int> onOptimizeProgress,
+            out List<SourceDocument> newDocs, out List<LoadedPage> newPages, out List<string> errors,
+            out int nextId, out string firstValidPath)
+        {
+            newDocs = new List<SourceDocument>();
+            newPages = new List<LoadedPage>();
+            errors = new List<string>();
+            nextId = 1;
+            firstValidPath = null;
+
+            foreach (string path in paths)
+            {
+                if (!File.Exists(path)) continue;
+                try
                 {
-                    if (!File.Exists(path)) continue;
-                    try
+                    if (path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                        List<PdfPageInfo> pList;
+                        var sd = LoadPdfSourceDoc(path, nextId++, out pList, onOptimizeProgress);
+                        newDocs.Add(sd);
+                        for (int i = 0; i < pList.Count; i++)
                         {
-                            List<PdfPageInfo> pList;
-                            var sd = LoadPdfSourceDoc(path, tempId++, out pList);
-                            newDocs.Add(sd);
-                            for (int i = 0; i < pList.Count; i++)
-                            {
-                                newPages.Add(new LoadedPage
-                                {
-                                    GlobalIndex = newPages.Count,
-                                    SourceDocId = sd.DocId,
-                                    LocalPageIndex = i,
-                                    IsImage = false,
-                                    BaseRotate = pList[i].Rotate,
-                                    Info = pList[i]
-                                });
-                            }
-                        }
-                        else
-                        {
-                            var sd = LoadImageSourceDoc(path, tempId++);
-                            newDocs.Add(sd);
-                            var info = MakeImagePdfPageInfo(sd, newPages.Count);
                             newPages.Add(new LoadedPage
                             {
                                 GlobalIndex = newPages.Count,
                                 SourceDocId = sd.DocId,
-                                LocalPageIndex = 0,
-                                IsImage = true,
-                                BaseRotate = sd.ExifRotate,
-                                Info = info
+                                LocalPageIndex = i,
+                                IsImage = false,
+                                BaseRotate = pList[i].Rotate,
+                                Info = pList[i]
                             });
                         }
-                        if (firstValidPath == null) firstValidPath = path;
                     }
-                    catch (OperationCanceledException)
+                    else
                     {
-                        // User cancelled the password prompt — silently skip without showing any error popup!
-                        continue;
+                        var sd = LoadImageSourceDoc(path, nextId++);
+                        newDocs.Add(sd);
+                        var info = MakeImagePdfPageInfo(sd, newPages.Count);
+                        newPages.Add(new LoadedPage
+                        {
+                            GlobalIndex = newPages.Count,
+                            SourceDocId = sd.DocId,
+                            LocalPageIndex = 0,
+                            IsImage = true,
+                            BaseRotate = sd.ExifRotate,
+                            Info = info
+                        });
                     }
-                    catch (Exception ex)
-                    {
-                        errors.Add(Path.GetFileName(path) + ": " + ex.Message);
-                    }
+                    if (firstValidPath == null) firstValidPath = path;
                 }
+                catch (OperationCanceledException)
+                {
+                    continue;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(Path.GetFileName(path) + ": " + ex.Message);
+                }
+            }
+        }
 
+        private void ApplyOpenedDocument(int requestedCount, List<SourceDocument> newDocs, List<LoadedPage> newPages,
+            List<string> errors, int tempId, string firstValidPath)
+        {
+            try
+            {
                 if (newPages.Count == 0)
                 {
                     foreach (var d in newDocs) d.Dispose();
@@ -3570,13 +3758,12 @@ namespace PdfSplitApp
                 _btnSave.ResetVisualState();
                 UpdateWindowTitle();
 
-                bool openGrid = paths.Length > 1;
+                bool openGrid = requestedCount > 1;
                 if (_gridMode && !openGrid) SetGridMode(false);
                 else if (!_gridMode && openGrid) SetGridMode(true);
                 else if (_gridMode) RebuildGridCards(true);
                 else ShowCurrentPage(true);
 
-                // Keep focus on canvas/grid instead of highlighting Output textbox!
                 if (_gridMode) _gridCanvas.Focus(); else _canvas.Focus();
 
                 SetStatus("Loaded " + newPages.Count + " page" + (newPages.Count == 1 ? "" : "s") +
@@ -3922,7 +4109,7 @@ namespace PdfSplitApp
                 if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd) || sd.RawBytes == null) return null;
                 docId = lp.SourceDocId;
                 localPage = lp.LocalPageIndex;
-                rawBytes = sd.RawBytes;
+                rawBytes = sd.PreviewBytes ?? sd.RawBytes;
                 tkey = docId + ":" + localPage;
                 lock (_tiledCacheLock)
                 {
@@ -4146,6 +4333,11 @@ namespace PdfSplitApp
 
         private void ShowCurrentPage(bool resetScroll)
         {
+            ShowCurrentPage(resetScroll, 0.0);
+        }
+
+        private void ShowCurrentPage(bool resetScroll, double initialScrollRatio)
+        {
             if (_currentPage < 0 || _currentPage >= _loadedPages.Count)
             {
                 if (_currentSource != null) { _currentSource.Dispose(); _currentSource = null; }
@@ -4179,8 +4371,11 @@ namespace PdfSplitApp
             if (resetScroll)
             {
                 _canvas.ScrollX = 0;
-                _canvas.ScrollY = 0;
-                if (_vScroll.Visible) { _suppressScrollEvent = true; _vScroll.Value = 0; _suppressScrollEvent = false; }
+                int targetSy = 0;
+                if (initialScrollRatio > 0.0 && _canvas.ContentHeight > _canvas.ClientSize.Height)
+                    targetSy = Math.Max(0, Math.Min(MaxScrollY, (int)Math.Round(initialScrollRatio * _canvas.ContentHeight)));
+                _canvas.ScrollY = targetSy;
+                if (_vScroll.Visible) { _suppressScrollEvent = true; _vScroll.Value = Math.Max(0, Math.Min(_vScroll.Maximum, targetSy)); _suppressScrollEvent = false; }
                 if (_hScroll.Visible) { _suppressScrollEvent = true; _hScroll.Value = 0; _suppressScrollEvent = false; }
             }
 
@@ -4273,7 +4468,7 @@ namespace PdfSplitApp
                 }
                 try
                 {
-                    Bitmap bmp = RenderTileFast(src, pno, t, pxW);
+                    Bitmap bmp = RenderTileFast(src, pno, t, pxW, true);
                     if (bmp != null) StoreInCache(key, bmp);
                 }
                 catch { }
@@ -4472,6 +4667,11 @@ namespace PdfSplitApp
 
         private Bitmap RenderTileFast(PageRenderSource src, int globalPageIndex, TileDef tile, int destWidth)
         {
+            return RenderTileFast(src, globalPageIndex, tile, destWidth, false);
+        }
+
+        private Bitmap RenderTileFast(PageRenderSource src, int globalPageIndex, TileDef tile, int destWidth, bool tryLockOnly)
+        {
             if (src == null) return null;
             if (globalPageIndex >= 0 && globalPageIndex < _loadedPages.Count)
             {
@@ -4487,7 +4687,7 @@ namespace PdfSplitApp
                     return null;
                 }
             }
-            return RenderTileFromDoc(src.Doc, tile, destWidth);
+            return RenderTileFromDoc(src.Doc, tile, destWidth, tryLockOnly);
         }
 
         private Bitmap RenderImageBitmapAtWidth(SourceDocument sd, int targetW, int targetH)
@@ -4513,10 +4713,27 @@ namespace PdfSplitApp
 
         private Bitmap RenderTileFromDoc(PdfDocument doc, TileDef tile, int destWidth)
         {
+            return RenderTileFromDoc(doc, tile, destWidth, false);
+        }
+
+        private Bitmap RenderTileFromDoc(PdfDocument doc, TileDef tile, int destWidth, bool tryLockOnly)
+        {
             byte[] bmpBytes = null;
             int ilen = 0;
-            lock (_winrtLock)
+            bool acquired = false;
+            try
             {
+                if (tryLockOnly)
+                {
+                    if (!Monitor.TryEnter(_winrtLock)) return null;
+                    acquired = true;
+                }
+                else
+                {
+                    Monitor.Enter(_winrtLock);
+                    acquired = true;
+                }
+
                 if (doc == null || tile.DocPageIndex >= doc.PageCount) return null;
                 using (var page = doc.GetPage(tile.DocPageIndex))
                 {
@@ -4547,6 +4764,10 @@ namespace PdfSplitApp
                         }
                     }
                 }
+            }
+            finally
+            {
+                if (acquired) Monitor.Exit(_winrtLock);
             }
 
             return DecodeRawBmpToBitmap(bmpBytes, ilen, false);
@@ -5165,18 +5386,10 @@ namespace PdfSplitApp
             if (cardIndex < 0 || cardIndex >= _gridCanvas.Cards.Count) return;
             var card = _gridCanvas.Cards[cardIndex];
             _currentPage = card.Key.PageIndex;
-            SetGridMode(false);
-            ShowCurrentPage(true);
             var pInfo = _loadedPages[_currentPage].Info;
-            if (pInfo.VisualHeightPts > 1 && _canvas.ContentHeight > _canvas.ClientSize.Height)
-            {
-                double ratio = card.YTopPts / pInfo.VisualHeightPts;
-                int sy = (int)Math.Round(ratio * _canvas.ContentHeight);
-                _canvas.ScrollY = Math.Max(0, Math.Min(MaxScrollY, sy));
-                UpdateScrollbars();
-                RenderVisibleTilesSync();
-                _canvas.Invalidate();
-            }
+            double ratio = (pInfo.VisualHeightPts > 1 && card.YTopPts > 0) ? (card.YTopPts / pInfo.VisualHeightPts) : 0.0;
+            SetGridMode(false);
+            ShowCurrentPage(true, ratio);
         }
 
         private void StoreThumbLruLocked(string key, Bitmap thumb)
