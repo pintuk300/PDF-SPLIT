@@ -100,6 +100,7 @@ namespace PdfSplitApp
         public PdfDocument Doc;
         public InMemoryRandomAccessStream BackingStream;
         public bool IsVirtualTiled;
+        public bool OwnsBackingStream = true;
         public List<TileDef> Tiles = new List<TileDef>();
         public int PixelWidth;
         public int TotalPixelHeight;
@@ -109,11 +110,28 @@ namespace PdfSplitApp
             if (IsVirtualTiled)
             {
                 Doc = null;
-                if (BackingStream != null)
+                if (OwnsBackingStream && BackingStream != null)
                 {
                     try { BackingStream.Dispose(); } catch { }
                     BackingStream = null;
                 }
+            }
+        }
+    }
+
+    internal sealed class CachedTiledDoc : IDisposable
+    {
+        public PdfDocument Doc;
+        public InMemoryRandomAccessStream BackingStream;
+        public List<double[]> Ranges;
+
+        public void Dispose()
+        {
+            Doc = null;
+            if (BackingStream != null)
+            {
+                try { BackingStream.Dispose(); } catch { }
+                BackingStream = null;
             }
         }
     }
@@ -614,6 +632,7 @@ namespace PdfSplitApp
     internal sealed class MainForm : Form
     {
         private const double TALL_PAGE_THRESHOLD_PTS = 1800.0;
+        private const double WINRT_SAFE_HEIGHT_PTS = 12000.0; // WinRT caps page.Size.Height at 19200 DIP (14400 pts)!
         private const double TILE_HEIGHT_PTS = 1200.0;
 
         private readonly string _initialFile;
@@ -632,11 +651,21 @@ namespace PdfSplitApp
         // Tile/page bitmap cache: key = "docId:localPage:tileIndex@pixelWidth"
         private readonly object _cacheLock = new object();
         private readonly object _winrtLock = new object();
+        private readonly object _tiledCacheLock = new object();
+        private readonly object _tiledBuildLock = new object();
+        private readonly Dictionary<string, CachedTiledDoc> _tiledDocCache = new Dictionary<string, CachedTiledDoc>();
         private readonly Dictionary<string, Bitmap> _bmpCache = new Dictionary<string, Bitmap>();
         private readonly LinkedList<string> _lruOrder = new LinkedList<string>();
         private long _cacheBytes = 0;
         private const long MAX_CACHE_BYTES = 96L * 1024L * 1024L;
         private readonly HashSet<string> _inFlight = new HashSet<string>();
+        private readonly HashSet<string> _tileFailed = new HashSet<string>();
+        private bool _tileWorkerRunning = false;
+        private int _tileWorkerToken = 0;
+        private int _canvasViewTop = 0;
+        private int _canvasViewBot = 800;
+        private int _canvasPrefTop = 0;
+        private int _canvasPrefBot = 1600;
         private int _loadGeneration = 0;
 
         // UI zoom state
@@ -3877,6 +3906,157 @@ namespace PdfSplitApp
             return targetW;
         }
 
+        private CachedTiledDoc GetOrBuildTiledDoc(int pageIndex)
+        {
+            if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return null;
+            int docId;
+            int localPage;
+            byte[] rawBytes;
+            string tkey;
+            lock (_winrtLock)
+            {
+                if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return null;
+                var lp = _loadedPages[pageIndex];
+                if (lp.IsImage) return null;
+                SourceDocument sd;
+                if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd) || sd.RawBytes == null) return null;
+                docId = lp.SourceDocId;
+                localPage = lp.LocalPageIndex;
+                rawBytes = sd.RawBytes;
+                tkey = docId + ":" + localPage;
+                lock (_tiledCacheLock)
+                {
+                    CachedTiledDoc hit;
+                    if (_tiledDocCache.TryGetValue(tkey, out hit)) return hit;
+                }
+            }
+
+            lock (_tiledBuildLock)
+            {
+                lock (_tiledCacheLock)
+                {
+                    CachedTiledDoc hit2;
+                    if (_tiledDocCache.TryGetValue(tkey, out hit2)) return hit2;
+                }
+
+                List<double[]> ranges;
+                byte[] tiledBytes = PdfLosslessSplitter.BuildSinglePageTiledPreview(rawBytes, localPage, TILE_HEIGHT_PTS, out ranges);
+                var ras = BytesToRas(tiledBytes);
+                PdfDocument vdoc = null;
+                try
+                {
+                    vdoc = WinRtSync.Await(PdfDocument.LoadFromStreamAsync(ras));
+                }
+                catch
+                {
+                    try { ras.Dispose(); } catch { }
+                    return null;
+                }
+
+                var entry = new CachedTiledDoc { Doc = vdoc, BackingStream = ras, Ranges = ranges };
+                lock (_winrtLock)
+                {
+                    if (!_sourceDocs.ContainsKey(docId))
+                    {
+                        entry.Dispose();
+                        return null;
+                    }
+                    lock (_tiledCacheLock)
+                    {
+                        CachedTiledDoc existing;
+                        if (_tiledDocCache.TryGetValue(tkey, out existing))
+                        {
+                            entry.Dispose();
+                            return existing;
+                        }
+                        _tiledDocCache[tkey] = entry;
+                        return entry;
+                    }
+                }
+            }
+        }
+
+        private Bitmap RenderTiledSliceBitmap(CachedTiledDoc tiled, double vw, double sx0, double sy0, double sx1, double sy1,
+            int destWidthPx, int maxOutHeightPx, bool opaqueRgb24, ref byte[] reusableBuf)
+        {
+            if (tiled == null || tiled.Doc == null || tiled.Ranges == null || tiled.Ranges.Count == 0) return null;
+            double clipW = Math.Max(1.0, sx1 - sx0);
+            double clipH = Math.Max(1.0, sy1 - sy0);
+            double scale = destWidthPx / clipW;
+            int outW = Math.Max(1, destWidthPx);
+            int outH = Math.Max(1, (int)Math.Round(clipH * scale));
+            if (maxOutHeightPx > 0 && outH > maxOutHeightPx)
+            {
+                double clamp = (double)maxOutHeightPx / outH;
+                outW = Math.Max(1, (int)Math.Round(outW * clamp));
+                outH = maxOutHeightPx;
+            }
+            double drawScale = outH / clipH;
+
+            // Collect intersecting virtual tiles
+            var hits = new List<int>(2);
+            for (int i = 0; i < tiled.Ranges.Count; i++)
+            {
+                double ty0 = tiled.Ranges[i][0];
+                double ty1 = tiled.Ranges[i][1];
+                if (ty1 <= sy0 || ty0 >= sy1) continue;
+                hits.Add(i);
+            }
+            if (hits.Count == 0) return null;
+
+            // Fast single-tile direct SourceRect path (zero extra stitching Bitmap!)
+            if (hits.Count == 1)
+            {
+                int ti = hits[0];
+                double ty0 = tiled.Ranges[ti][0];
+                double ty1 = tiled.Ranges[ti][1];
+                double iy0 = Math.Max(sy0, ty0);
+                double iy1 = Math.Min(sy1, ty1);
+                double tileH = Math.Max(1.0, ty1 - ty0);
+                int byteLen;
+                if (!RenderSliceRawBmpFromDoc(tiled.Doc, (uint)ti, vw, tileH, sx0, iy0 - ty0, sx1, iy1 - ty0,
+                    outW, outH, ref reusableBuf, out byteLen))
+                    return null;
+                return DecodeRawBmpToBitmap(reusableBuf, byteLen, opaqueRgb24);
+            }
+
+            // Multi-tile boundary stitch using exact per-tile SourceRect strips
+            var fmt = opaqueRgb24 ? PixelFormat.Format24bppRgb : PixelFormat.Format32bppPArgb;
+            var outBmp = new Bitmap(outW, outH, fmt);
+            using (var g = Graphics.FromImage(outBmp))
+            {
+                g.Clear(Color.White);
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                for (int k = 0; k < hits.Count; k++)
+                {
+                    int ti = hits[k];
+                    double ty0 = tiled.Ranges[ti][0];
+                    double ty1 = tiled.Ranges[ti][1];
+                    double iy0 = Math.Max(sy0, ty0);
+                    double iy1 = Math.Min(sy1, ty1);
+                    if (iy1 <= iy0) continue;
+
+                    int yStart = Math.Max(0, Math.Min(outH - 1, (int)Math.Round((iy0 - sy0) * drawScale)));
+                    int yEnd = Math.Max(yStart, Math.Min(outH, (int)Math.Round((iy1 - sy0) * drawScale)));
+                    int stripH = yEnd - yStart;
+                    if (stripH <= 0) continue;
+
+                    double tileH = Math.Max(1.0, ty1 - ty0);
+                    int byteLen;
+                    if (!RenderSliceRawBmpFromDoc(tiled.Doc, (uint)ti, vw, tileH, sx0, iy0 - ty0, sx1, iy1 - ty0,
+                        outW, stripH, ref reusableBuf, out byteLen))
+                        continue;
+                    using (Bitmap strip = DecodeRawBmpToBitmap(reusableBuf, byteLen, opaqueRgb24))
+                    {
+                        if (strip != null)
+                            g.DrawImage(strip, new Rectangle(0, yStart, outW, stripH), new Rectangle(0, 0, strip.Width, strip.Height), GraphicsUnit.Pixel);
+                    }
+                }
+            }
+            return outBmp;
+        }
+
         private PageRenderSource BuildPageSource(int pageIndex, int pxW)
         {
             var lp = _loadedPages[pageIndex];
@@ -3906,33 +4086,33 @@ namespace PdfSplitApp
 
             if (pInfo.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS)
             {
-                List<double[]> ranges;
-                byte[] tiledBytes = PdfLosslessSplitter.BuildSinglePageTiledPreview(sd.RawBytes, lp.LocalPageIndex, TILE_HEIGHT_PTS, out ranges);
-                var ras = BytesToRas(tiledBytes);
-                PdfDocument vdoc = WinRtSync.Await(PdfDocument.LoadFromStreamAsync(ras));
-
-                src.IsVirtualTiled = true;
-                src.BackingStream = ras;
-                src.Doc = vdoc;
-
-                int curTop = 0;
-                for (int i = 0; i < ranges.Count; i++)
+                CachedTiledDoc tiled = GetOrBuildTiledDoc(pageIndex);
+                if (tiled != null)
                 {
-                    double y0 = ranges[i][0];
-                    double y1 = ranges[i][1];
-                    int hPx = Math.Max(1, (int)Math.Round((y1 - y0) * scale));
-                    src.Tiles.Add(new TileDef
+                    src.IsVirtualTiled = true;
+                    src.OwnsBackingStream = false;
+                    src.BackingStream = tiled.BackingStream;
+                    src.Doc = tiled.Doc;
+
+                    int curTop = 0;
+                    for (int i = 0; i < tiled.Ranges.Count; i++)
                     {
-                        TileIndex = i,
-                        DocPageIndex = (uint)i,
-                        YTopPts = y0,
-                        YBotPts = y1,
-                        TopPx = curTop,
-                        HeightPx = hPx
-                    });
-                    curTop += hPx;
+                        double y0 = tiled.Ranges[i][0];
+                        double y1 = tiled.Ranges[i][1];
+                        int hPx = Math.Max(1, (int)Math.Round((y1 - y0) * scale));
+                        src.Tiles.Add(new TileDef
+                        {
+                            TileIndex = i,
+                            DocPageIndex = (uint)i,
+                            YTopPts = y0,
+                            YBotPts = y1,
+                            TopPx = curTop,
+                            HeightPx = hPx
+                        });
+                        curTop += hPx;
+                    }
+                    src.TotalPixelHeight = Math.Max(1, curTop);
                 }
-                src.TotalPixelHeight = Math.Max(1, curTop);
             }
             else
             {
@@ -3953,6 +4133,17 @@ namespace PdfSplitApp
             return src;
         }
 
+        private void ResetTileWorkerForNewGeneration()
+        {
+            Interlocked.Increment(ref _loadGeneration);
+            lock (_cacheLock)
+            {
+                _tileFailed.Clear();
+                _tileWorkerRunning = false;
+                _tileWorkerToken++;
+            }
+        }
+
         private void ShowCurrentPage(bool resetScroll)
         {
             if (_currentPage < 0 || _currentPage >= _loadedPages.Count)
@@ -3963,7 +4154,7 @@ namespace PdfSplitApp
                 return;
             }
 
-            Interlocked.Increment(ref _loadGeneration);
+            ResetTileWorkerForNewGeneration();
             int pno = _currentPage;
             int pxW = ComputeTargetPixelWidth(pno);
             UpdateZoomLabel();
@@ -4012,7 +4203,7 @@ namespace PdfSplitApp
             if (preserveAnchor && _currentSource.TotalPixelHeight > 0)
                 anchorRatio = Math.Max(0.0, Math.Min(1.0, _canvas.ScrollY / (double)_currentSource.TotalPixelHeight));
 
-            Interlocked.Increment(ref _loadGeneration);
+            ResetTileWorkerForNewGeneration();
             var pInfo = _loadedPages[pno].Info;
             double scale = newW / Math.Max(1.0, pInfo.VisualWidthPts);
 
@@ -4058,8 +4249,8 @@ namespace PdfSplitApp
                     drawAction(bmp);
                     return true;
                 }
+                EnsureTileWorkerLocked(_currentSource, pageIndex, pxW, Volatile.Read(ref _loadGeneration));
             }
-            RequestTileAsync(_currentSource, pageIndex, tile, pxW, Volatile.Read(ref _loadGeneration));
             return false;
         }
 
@@ -4099,92 +4290,182 @@ namespace PdfSplitApp
             int vh = Math.Max(300, _canvas.ClientSize.Height);
             int viewTop = Math.Max(0, _canvas.ScrollY - 24);
             int viewBot = viewTop + vh + 48;
+            int prefTop = Math.Max(0, viewTop - vh * 2);
+            int prefBot = viewBot + vh * 2;
 
-            foreach (var t in src.Tiles)
+            lock (_cacheLock)
             {
-                if (t.TopPx + t.HeightPx >= viewTop && t.TopPx <= viewBot)
-                    RequestTileAsync(src, pno, t, pxW, gen);
-            }
-            int prefTop = Math.Max(0, viewTop - vh);
-            int prefBot = viewBot + vh;
-            foreach (var t in src.Tiles)
-            {
-                if (t.TopPx + t.HeightPx >= prefTop && t.TopPx <= prefBot)
-                    RequestTileAsync(src, pno, t, pxW, gen);
-            }
-
-            if (!src.IsVirtualTiled && _loadedPages.Count > 1)
-            {
-                foreach (int nb in new[] { pno + 1, pno + 2, pno - 1 })
-                {
-                    if (nb < 0 || nb >= _loadedPages.Count) continue;
-                    var nbLp = _loadedPages[nb];
-                    if (nbLp.Info.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS) continue;
-                    int nbW = _fitWidth ? pxW : Math.Min(2600, Math.Max(220, ((int)Math.Round(nbLp.Info.VisualWidthPts * _zoomScale) + 4) / 8 * 8));
-                    string key = TileCacheKey(nb, 0, nbW);
-                    lock (_cacheLock)
-                    {
-                        if (_bmpCache.ContainsKey(key) || !_inFlight.Add(key)) continue;
-                    }
-                    SourceDocument nbDoc;
-                    if (!_sourceDocs.TryGetValue(nbLp.SourceDocId, out nbDoc))
-                    {
-                        lock (_cacheLock) _inFlight.Remove(key);
-                        continue;
-                    }
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        try
-                        {
-                            if (gen != Volatile.Read(ref _loadGeneration)) return;
-                            int nbH = Math.Max(1, (int)Math.Round(nbLp.Info.VisualHeightPts * (nbW / Math.Max(1.0, nbLp.Info.VisualWidthPts))));
-                            Bitmap bmp;
-                            if (nbLp.IsImage)
-                            {
-                                bmp = RenderImageBitmapAtWidth(nbDoc, nbW, nbH);
-                            }
-                            else
-                            {
-                                var dummy = new TileDef { TileIndex = 0, DocPageIndex = (uint)nbLp.LocalPageIndex, HeightPx = nbH };
-                                bmp = RenderTileFromDoc(nbDoc.WinrtDoc, dummy, nbW);
-                            }
-                            if (bmp != null) StoreInCache(key, bmp);
-                        }
-                        catch { }
-                        finally { lock (_cacheLock) _inFlight.Remove(key); }
-                    });
-                }
+                _canvasViewTop = viewTop;
+                _canvasViewBot = viewBot;
+                _canvasPrefTop = prefTop;
+                _canvasPrefBot = prefBot;
+                EnsureTileWorkerLocked(src, pno, pxW, gen);
             }
         }
 
-        private void RequestTileAsync(PageRenderSource src, int pageIndex, TileDef tile, int pxW, int gen)
+        private TileDef PickNextTileLocked(PageRenderSource src, int pno, int pxW, out string outKey)
         {
-            if (src == null) return;
-            string key = TileCacheKey(pageIndex, tile.TileIndex, pxW);
-            lock (_cacheLock)
+            outKey = null;
+            if (src == null) return null;
+            int viewTop = _canvasViewTop;
+            int viewBot = _canvasViewBot;
+            int prefTop = _canvasPrefTop;
+            int prefBot = _canvasPrefBot;
+            int center = (viewTop + viewBot) >> 1;
+
+            TileDef bestVis = null; int bestVisDist = int.MaxValue; string bestVisKey = null;
+            TileDef bestPref = null; int bestPrefDist = int.MaxValue; string bestPrefKey = null;
+
+            for (int i = 0; i < src.Tiles.Count; i++)
             {
-                if (_bmpCache.ContainsKey(key) || !_inFlight.Add(key)) return;
+                var t = src.Tiles[i];
+                int tBot = t.TopPx + t.HeightPx;
+                if (tBot < prefTop || t.TopPx > prefBot) continue;
+                string key = TileCacheKey(pno, t.TileIndex, pxW);
+                if (_bmpCache.ContainsKey(key) || _inFlight.Contains(key) || _tileFailed.Contains(key)) continue;
+
+                int dist = Math.Abs(((t.TopPx + tBot) >> 1) - center);
+                if (tBot >= viewTop && t.TopPx <= viewBot)
+                {
+                    if (dist < bestVisDist) { bestVisDist = dist; bestVis = t; bestVisKey = key; }
+                }
+                else
+                {
+                    if (dist < bestPrefDist) { bestPrefDist = dist; bestPref = t; bestPrefKey = key; }
+                }
             }
+            if (bestVis != null) { outKey = bestVisKey; return bestVis; }
+            if (bestPref != null) { outKey = bestPrefKey; return bestPref; }
+            return null;
+        }
+
+        private bool PickNextNeighborPageLocked(PageRenderSource src, int pno, int pxW, out int outNb, out int outNbW, out string outKey)
+        {
+            outNb = -1; outNbW = 0; outKey = null;
+            if (src == null || src.IsVirtualTiled || _loadedPages.Count <= 1) return false;
+            int[] nbs = new[] { pno + 1, pno + 2, pno - 1 };
+            for (int i = 0; i < nbs.Length; i++)
+            {
+                int nb = nbs[i];
+                if (nb < 0 || nb >= _loadedPages.Count) continue;
+                var nbLp = _loadedPages[nb];
+                if (nbLp.Info.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS) continue;
+                int nbW = _fitWidth ? pxW : Math.Min(2600, Math.Max(220, ((int)Math.Round(nbLp.Info.VisualWidthPts * _zoomScale) + 4) / 8 * 8));
+                string key = TileCacheKey(nb, 0, nbW);
+                if (_bmpCache.ContainsKey(key) || _inFlight.Contains(key) || _tileFailed.Contains(key)) continue;
+                outNb = nb; outNbW = nbW; outKey = key;
+                return true;
+            }
+            return false;
+        }
+
+        private void EnsureTileWorkerLocked(PageRenderSource src, int pageIndex, int pxW, int gen)
+        {
+            if (_tileWorkerRunning || src == null || _gridMode || _pauseBgPrefetch || IsDisposed) return;
+            string testKey;
+            int testNb, testNbW;
+            if (PickNextTileLocked(src, pageIndex, pxW, out testKey) == null &&
+                !PickNextNeighborPageLocked(src, pageIndex, pxW, out testNb, out testNbW, out testKey))
+                return;
+
+            _tileWorkerRunning = true;
+            int myToken = ++_tileWorkerToken;
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
                 {
-                    if (gen != Volatile.Read(ref _loadGeneration) || src != _currentSource) return;
-                    Bitmap bmp = RenderTileFast(src, pageIndex, tile, pxW);
-                    if (bmp == null) return;
-                    StoreInCache(key, bmp);
-                    if (gen != Volatile.Read(ref _loadGeneration) || IsDisposed) return;
-                    BeginInvoke((Action)(() =>
+                    while (!IsDisposed && !_gridMode && !_pauseBgPrefetch && gen == Volatile.Read(ref _loadGeneration) && src == _currentSource)
                     {
-                        if (!IsDisposed && _currentPage == pageIndex)
-                            _canvas.Invalidate();
-                    }));
+                        TileDef tile = null;
+                        string key = null;
+                        int nb = -1, nbW = 0;
+                        bool isTile = false;
+
+                        lock (_cacheLock)
+                        {
+                            if (_tileWorkerToken != myToken || gen != Volatile.Read(ref _loadGeneration) || src != _currentSource) return;
+                            tile = PickNextTileLocked(src, pageIndex, pxW, out key);
+                            if (tile != null)
+                            {
+                                isTile = true;
+                                _inFlight.Add(key);
+                            }
+                            else if (PickNextNeighborPageLocked(src, pageIndex, pxW, out nb, out nbW, out key))
+                            {
+                                _inFlight.Add(key);
+                            }
+                            else
+                            {
+                                _tileWorkerRunning = false;
+                                return;
+                            }
+                        }
+
+                        try
+                        {
+                            Bitmap bmp = null;
+                            if (isTile)
+                            {
+                                bmp = RenderTileFast(src, pageIndex, tile, pxW);
+                            }
+                            else
+                            {
+                                var nbLp = _loadedPages[nb];
+                                SourceDocument nbDoc;
+                                if (_sourceDocs.TryGetValue(nbLp.SourceDocId, out nbDoc))
+                                {
+                                    int nbH = Math.Max(1, (int)Math.Round(nbLp.Info.VisualHeightPts * (nbW / Math.Max(1.0, nbLp.Info.VisualWidthPts))));
+                                    if (nbLp.IsImage) bmp = RenderImageBitmapAtWidth(nbDoc, nbW, nbH);
+                                    else bmp = RenderTileFromDoc(nbDoc.WinrtDoc, new TileDef { TileIndex = 0, DocPageIndex = (uint)nbLp.LocalPageIndex, HeightPx = nbH }, nbW);
+                                }
+                            }
+
+                            if (bmp != null)
+                            {
+                                if (gen == Volatile.Read(ref _loadGeneration))
+                                {
+                                    StoreInCache(key, bmp);
+                                    if (isTile && !IsDisposed)
+                                    {
+                                        BeginInvoke((Action)(() =>
+                                        {
+                                            if (!IsDisposed && _currentPage == pageIndex)
+                                                _canvas.Invalidate();
+                                        }));
+                                    }
+                                }
+                                else bmp.Dispose();
+                            }
+                            else
+                            {
+                                lock (_cacheLock)
+                                {
+                                    if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
+                                        _tileFailed.Add(key);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            lock (_cacheLock)
+                            {
+                                if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
+                                    _tileFailed.Add(key);
+                            }
+                        }
+                        finally
+                        {
+                            lock (_cacheLock) _inFlight.Remove(key);
+                        }
+                    }
                 }
-                catch { }
                 finally
                 {
-                    lock (_cacheLock) _inFlight.Remove(key);
+                    lock (_cacheLock)
+                    {
+                        if (_tileWorkerToken == myToken) _tileWorkerRunning = false;
+                    }
                 }
             });
         }
@@ -4318,9 +4599,10 @@ namespace PdfSplitApp
 
         private void DisposeDocAndCache()
         {
-            Interlocked.Increment(ref _loadGeneration);
+            ResetTileWorkerForNewGeneration();
             ClearThumbCache();
             lock (_winrtLock)
+            lock (_tiledCacheLock)
             lock (_cacheLock)
             {
                 if (_currentSource != null) { _currentSource.Dispose(); _currentSource = null; }
@@ -4329,7 +4611,10 @@ namespace PdfSplitApp
                 _bmpCache.Clear();
                 _lruOrder.Clear();
                 _inFlight.Clear();
+                _tileFailed.Clear();
                 _cacheBytes = 0;
+                foreach (var kv in _tiledDocCache) kv.Value.Dispose();
+                _tiledDocCache.Clear();
                 foreach (var kv in _sourceDocs) kv.Value.Dispose();
                 _sourceDocs.Clear();
                 _loadedPages.Clear();
@@ -4559,6 +4844,7 @@ namespace PdfSplitApp
                 _btnGridToggle.ForeColor = Color.FromArgb(30, 41, 59);
                 _lblHint.Text = "Left Click: Add Red Line   •   Drag Line: Adjust   •   Right Click Line: Delete   •   G: Grid View   •   C: Crop   •   Ctrl+Wheel: Zoom";
                 UpdateScrollbars();
+                EnsureVisibleTilesAndPrefetch();
                 _canvas.Invalidate();
                 _canvas.Focus();
                 UpdateToolHint();
@@ -5110,110 +5396,35 @@ namespace PdfSplitApp
 
             if (pInfo.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS)
             {
-                PageRenderSource tempSrc = null;
-                PageRenderSource srcToUse = null;
-                if (_currentSource != null && _currentSource.IsVirtualTiled && _currentPage == pno)
-                {
-                    srcToUse = _currentSource;
-                }
-                else
-                {
-                    tempSrc = BuildPageSource(pno, targetW);
-                    srcToUse = tempSrc;
-                }
+                CachedTiledDoc tiled = GetOrBuildTiledDoc(pno);
+                if (tiled == null) return null;
 
-                try
+                double sliceH = Math.Max(1.0, card.YBotPts - card.YTopPts);
+                bool isThumbMode = (maxOutHeight <= 700);
+                double sy0 = Math.Max(0.0, card.YTopPts + card.Crop.Top);
+                double sy1 = Math.Min(vh, card.YBotPts - card.Crop.Bottom);
+                if (isThumbMode && sliceH / vw > 2.2)
+                    sy1 = Math.Min(sy1, sy0 + Math.Min(sliceH, vw * 1.414));
+                double sx0 = Math.Max(0.0, card.Crop.Left);
+                double sx1 = Math.Min(vw, vw - card.Crop.Right);
+                if (sx1 <= sx0 + 1.0) { sx0 = 0.0; sx1 = vw; }
+                if (sy1 <= sy0 + 1.0) { sy0 = Math.Max(0.0, card.YTopPts); sy1 = Math.Min(vh, card.YBotPts); }
+
+                byte[] tmpBuf = null;
+                Bitmap outBmp = RenderTiledSliceBitmap(tiled, vw, sx0, sy0, sx1, sy1, targetW, maxOutHeight, false, ref tmpBuf);
+                if (outBmp == null) return null;
+
+                PageEditState stAnn;
+                lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn); }
+                var annT = stAnn != null ? stAnn.Annotations : null;
+                if (annT != null && annT.HasAny)
                 {
-                    double sliceH = Math.Max(1.0, card.YBotPts - card.YTopPts);
-                    bool isThumbMode = (maxOutHeight <= 700);
-                    if (isThumbMode && sliceH / vw > 2.2)
-                    {
-                        double previewPtsH = Math.Min(sliceH, vw * 1.414);
-                        double previewEnd = card.YTopPts + previewPtsH;
-                        double pScale = targetW / vw;
-                        int outW = Math.Max(120, targetW);
-                        int outH = Math.Max(1, (int)Math.Round(previewPtsH * pScale));
-                        var outBmp = new Bitmap(outW, outH, PixelFormat.Format32bppPArgb);
-                        using (var g = Graphics.FromImage(outBmp))
-                        {
-                            g.Clear(Color.White);
-                            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                            foreach (var t in srcToUse.Tiles)
-                            {
-                                if (t.YBotPts <= card.YTopPts || t.YTopPts >= previewEnd) continue;
-                                double iy0 = Math.Max(card.YTopPts, t.YTopPts);
-                                double iy1 = Math.Min(previewEnd, t.YBotPts);
-                                if (iy1 <= iy0) continue;
-                                int tileH = Math.Max(1, (int)Math.Round((t.YBotPts - t.YTopPts) * pScale));
-                                var tCopy = new TileDef { TileIndex = t.TileIndex, DocPageIndex = t.DocPageIndex, YTopPts = t.YTopPts, YBotPts = t.YBotPts, HeightPx = tileH };
-                                Bitmap tbmp = RenderTileFromDoc(srcToUse.Doc, tCopy, outW);
-                                if (tbmp == null) continue;
-                                using (tbmp)
-                                {
-                                    double tH = Math.Max(1.0, t.YBotPts - t.YTopPts);
-                                    float srcY = (float)((iy0 - t.YTopPts) / tH * tbmp.Height);
-                                    float srcH = (float)((iy1 - iy0) / tH * tbmp.Height);
-                                    float dstY = (float)((iy0 - card.YTopPts) * pScale);
-                                    float dstH = (float)((iy1 - iy0) * pScale);
-                                    g.DrawImage(tbmp, new RectangleF(0, dstY, outBmp.Width, dstH),
-                                        new RectangleF(0, srcY, tbmp.Width, srcH), GraphicsUnit.Pixel);
-                                }
-                            }
-                            PageEditState stAnn1;
-                            lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn1); }
-                            var ann1 = stAnn1 != null ? stAnn1.Annotations : null;
-                            if (ann1 != null && ann1.HasAny)
-                                AnnotationRenderer.DrawOnGraphics(g, ann1, 0, card.YTopPts, 0, 0, pScale, pScale, -1);
-                        }
-                        return ApplyCropToThumb(outBmp, vw, previewPtsH, card.Crop);
-                    }
-
-                    double scale = targetW / vw;
-                    int fullH = Math.Max(1, (int)Math.Round(sliceH * scale));
-                    int outH2 = Math.Max(1, Math.Min(maxOutHeight, fullH));
-                    double drawScale = outH2 / sliceH;
-                    int outW2 = Math.Max(1, (int)Math.Round(vw * drawScale));
-                    int tileRenderW = Math.Min(targetW, Math.Max(120, outW2));
-
-                    var outBmp2 = new Bitmap(outW2, outH2, PixelFormat.Format32bppPArgb);
-                    using (var g = Graphics.FromImage(outBmp2))
-                    {
-                        g.Clear(Color.White);
-                        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                        foreach (var t in srcToUse.Tiles)
-                        {
-                            if (t.YBotPts <= card.YTopPts || t.YTopPts >= card.YBotPts) continue;
-                            double iy0 = Math.Max(card.YTopPts, t.YTopPts);
-                            double iy1 = Math.Min(card.YBotPts, t.YBotPts);
-                            if (iy1 <= iy0) continue;
-
-                            int tileH = Math.Max(1, (int)Math.Round((t.YBotPts - t.YTopPts) * (tileRenderW / vw)));
-                            var tCopy = new TileDef { TileIndex = t.TileIndex, DocPageIndex = t.DocPageIndex, YTopPts = t.YTopPts, YBotPts = t.YBotPts, HeightPx = tileH };
-                            Bitmap tbmp = RenderTileFromDoc(srcToUse.Doc, tCopy, tileRenderW);
-                            if (tbmp == null) continue;
-                            using (tbmp)
-                            {
-                                double tH = Math.Max(1.0, t.YBotPts - t.YTopPts);
-                                float srcY = (float)((iy0 - t.YTopPts) / tH * tbmp.Height);
-                                float srcH = (float)((iy1 - iy0) / tH * tbmp.Height);
-                                float dstY = (float)((iy0 - card.YTopPts) * drawScale);
-                                float dstH = (float)((iy1 - iy0) * drawScale);
-                                g.DrawImage(tbmp, new RectangleF(0, dstY, outBmp2.Width, dstH),
-                                    new RectangleF(0, srcY, tbmp.Width, srcH), GraphicsUnit.Pixel);
-                            }
-                        }
-                        PageEditState stAnn2;
-                        lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn2); }
-                        var ann2 = stAnn2 != null ? stAnn2.Annotations : null;
-                        if (ann2 != null && ann2.HasAny)
-                            AnnotationRenderer.DrawOnGraphics(g, ann2, 0, card.YTopPts, 0, 0, outW2 / vw, outH2 / sliceH, -1);
-                    }
-                    return ApplyCropToThumb(outBmp2, vw, sliceH, card.Crop);
+                    double sx = outBmp.Width / Math.Max(1.0, sx1 - sx0);
+                    double sy = outBmp.Height / Math.Max(1.0, sy1 - sy0);
+                    using (var g = Graphics.FromImage(outBmp))
+                        AnnotationRenderer.DrawOnGraphics(g, annT, sx0, sy0, 0, 0, sx, sy, -1);
                 }
-                finally
-                {
-                    if (tempSrc != null) tempSrc.Dispose();
-                }
+                return outBmp;
             }
 
             double nScale = targetW / vw;
@@ -5511,11 +5722,13 @@ namespace PdfSplitApp
             var ann = pageSt != null ? pageSt.Annotations : null;
             bool hasAnn = (ann != null && ann.HasAny);
 
-            // FASTEST PATH (Adobe-style): unannotated PDF page -> WinRT lossless BMP -> parallel LUT -> raw bottom-up DIB -> StretchDIBits!
+            // FASTEST PATH (Adobe-style): unannotated PDF page <= 12000pt (below WinRT's 19200 DIP hard cap!)
+            // -> WinRT lossless BMP -> parallel LUT -> raw bottom-up DIB -> StretchDIBits!
             // Zero PNG encode, zero PNG decode, zero intermediate Bitmap, zero LOH thrashing on 60+ page jobs!
+            bool useTiledFallback = (!lp.IsImage && vh > WINRT_SAFE_HEIGHT_PTS);
             bool haveRawBmp = false;
             int rawByteLen = 0;
-            if (!lp.IsImage && sd.WinrtDoc != null)
+            if (!lp.IsImage && sd.WinrtDoc != null && !useTiledFallback)
             {
                 haveRawBmp = RenderSliceRawBmpFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1,
                     targetW, 3800, ref slot.RawBmp, out rawByteLen);
@@ -5528,7 +5741,7 @@ namespace PdfSplitApp
                 }
             }
 
-            // Annotated / Image / fallback path (still uses lossless BMP + parallel LUT + StretchDIBits when unrotated!)
+            // Mega-tall (> 12000pt) / Annotated / Image / fallback path (still uses lossless BMP + parallel LUT + StretchDIBits!)
             Bitmap rendered;
             if (lp.IsImage || sd.WinrtDoc == null)
             {
@@ -5538,7 +5751,17 @@ namespace PdfSplitApp
             }
             else
             {
-                Bitmap sliceBmp = DecodeRawBmpToBitmap(slot.RawBmp, rawByteLen, false);
+                Bitmap sliceBmp;
+                if (useTiledFallback)
+                {
+                    CachedTiledDoc tiled = GetOrBuildTiledDoc(pno);
+                    if (tiled == null) return null;
+                    sliceBmp = RenderTiledSliceBitmap(tiled, vw, sx0, sy0, sx1, sy1, targetW, 3800, false, ref slot.RawBmp);
+                }
+                else
+                {
+                    sliceBmp = DecodeRawBmpToBitmap(slot.RawBmp, rawByteLen, false);
+                }
                 if (sliceBmp == null) return null;
                 if (hasAnn)
                 {
@@ -5607,12 +5830,25 @@ namespace PdfSplitApp
                 return FlattenToOpaqueRgb24(bImg);
             }
 
-            // Razor-sharp vector-direct SourceRect render of ONLY this slice (max 3800px tall -> true 240-300 DPI!)
-            Bitmap sliceBmp = RenderSliceFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1, targetW, 3800, false);
+            // Mega-tall (> 12000pt) pages MUST use cached virtual tiles because WinRT caps page.Size.Height at 19200 DIP (14400 pts)!
+            Bitmap sliceBmp;
+            if (vh > WINRT_SAFE_HEIGHT_PTS)
+            {
+                CachedTiledDoc tiled = GetOrBuildTiledDoc(pno);
+                if (tiled == null) return null;
+                byte[] tmpBuf = null;
+                sliceBmp = RenderTiledSliceBitmap(tiled, vw, sx0, sy0, sx1, sy1, targetW, 3800, false, ref tmpBuf);
+            }
+            else
+            {
+                sliceBmp = RenderSliceFromDoc(sd.WinrtDoc, (uint)lp.LocalPageIndex, vw, vh, sx0, sy0, sx1, sy1, targetW, 3800, false);
+            }
             if (sliceBmp == null) return null;
 
-            // Composite annotations at exact cropped slice coordinates
-            var ann = (pno >= 0 && pno < _loadedPages.Count) ? GetOrCreateState(pno).Annotations : null;
+            // Composite annotations at exact cropped slice coordinates (thread-safe lookup)
+            PageEditState printSt;
+            lock (_pageStates) { _pageStates.TryGetValue(pno, out printSt); }
+            var ann = printSt != null ? printSt.Annotations : null;
             if (ann != null && ann.HasAny)
             {
                 double sx = sliceBmp.Width / clipW;
@@ -5726,6 +5962,10 @@ namespace PdfSplitApp
                 if (_gridMode)
                 {
                     lock (_thumbLock) { EnsureThumbWorkerLocked(Volatile.Read(ref _thumbGen)); }
+                }
+                else
+                {
+                    EnsureVisibleTilesAndPrefetch();
                 }
             }
         }
