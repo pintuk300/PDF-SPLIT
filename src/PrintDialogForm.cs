@@ -131,6 +131,8 @@ namespace PdfSplitApp
         private readonly Button _btnCancel;
         private volatile bool _isPrinting = false;
         private volatile bool _cancelRequested = false;
+        private bool _driverIsMono = false;
+        private readonly Label _lblDriverMode;
 
         private List<int> _resolvedIndices = new List<int>();
         private int _previewPos = 0;
@@ -301,6 +303,15 @@ namespace PdfSplitApp
 
             // --- RIGHT: LIVE PAPER PREVIEW ---
             _lblScale = new Label { Text = "Scale: 100%", Location = new Point(408, 92), AutoSize = true };
+            _lblDriverMode = new Label
+            {
+                Text = "",
+                Location = new Point(628, 92),
+                Size = new Size(116, 18),
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Segoe UI", 8.0f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(21, 128, 61)
+            };
             _lblPaperDims = new Label { Text = "8.27 × 11.69 Inches", Location = new Point(408, 114), AutoSize = true, ForeColor = Color.FromArgb(51, 65, 85) };
 
             _previewBox = new PrintPreviewBox
@@ -371,7 +382,7 @@ namespace PdfSplitApp
                 lblPrinter, _cmbPrinter, _btnProps, _chkGrayscale, lblDark, _cmbDarkness,
                 lblCopies, _numCopies, lblPaper, _cmbPaper, _chkReverse, lblQual, _cmbQuality,
                 sep, grpPages, grpSizing,
-                _lblScale, _lblPaperDims, _previewBox,
+                _lblScale, _lblDriverMode, _lblPaperDims, _previewBox,
                 _btnPrev, _trackPage, _btnNext, _lblPageCount,
                 _btnPrint, btnCancel
             });
@@ -379,7 +390,7 @@ namespace PdfSplitApp
             PopulatePrinters();
 
             // Event wiring for live instant preview
-            _cmbPrinter.SelectedIndexChanged += (s, e) => { _devModeBytes = null; UpdatePreview(); };
+            _cmbPrinter.SelectedIndexChanged += (s, e) => { _devModeBytes = null; RefreshDriverColorMode(); UpdatePreview(); };
             _cmbPaper.SelectedIndexChanged += (s, e) => UpdatePreview();
             _chkGrayscale.CheckedChanged += (s, e) => UpdatePreview();
             _cmbDarkness.SelectedIndexChanged += (s, e) => UpdatePreview();
@@ -418,7 +429,53 @@ namespace PdfSplitApp
             };
 
             RebuildResolvedPages();
+            RefreshDriverColorMode();
             UpdatePreview();
+        }
+
+        private static bool DetectPrinterDriverMonochrome(string printerName, byte[] devModeBytes)
+        {
+            if (string.IsNullOrEmpty(printerName)) return false;
+            try
+            {
+                var ps = new PrinterSettings { PrinterName = printerName };
+                if (devModeBytes != null && devModeBytes.Length > 0)
+                {
+                    IntPtr pDm = Marshal.AllocHGlobal(devModeBytes.Length);
+                    try
+                    {
+                        Marshal.Copy(devModeBytes, 0, pDm, devModeBytes.Length);
+                        ps.SetHdevmode(pDm);
+                        ps.DefaultPageSettings.SetHdevmode(pDm);
+                    }
+                    finally { Marshal.FreeHGlobal(pDm); }
+                }
+                return !ps.DefaultPageSettings.Color;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void RefreshDriverColorMode()
+        {
+            string printerName = _cmbPrinter.SelectedItem as string;
+            _driverIsMono = DetectPrinterDriverMonochrome(printerName, _devModeBytes);
+            if (_driverIsMono)
+            {
+                _lblDriverMode.Text = "Driver: B&W";
+                _lblDriverMode.ForeColor = Color.FromArgb(21, 128, 61);
+            }
+            else if (!string.IsNullOrEmpty(printerName))
+            {
+                _lblDriverMode.Text = "Driver: Color";
+                _lblDriverMode.ForeColor = Color.FromArgb(71, 85, 105);
+            }
+            else
+            {
+                _lblDriverMode.Text = "";
+            }
         }
 
         private void PopulatePrinters()
@@ -474,6 +531,8 @@ namespace PdfSplitApp
                     {
                         _devModeBytes = new byte[size];
                         Marshal.Copy(pDevMode, _devModeBytes, 0, size);
+                        RefreshDriverColorMode();
+                        UpdatePreview();
                     }
                 }
                 finally { Marshal.FreeHGlobal(pDevMode); }
@@ -644,7 +703,8 @@ namespace PdfSplitApp
                 catch { bmp = null; }
             }
 
-            _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, _chkGrayscale.Checked, item.ExtraRotate, _cmbDarkness.SelectedIndex);
+            bool effectivePreviewGray = _chkGrayscale.Checked || _driverIsMono;
+            _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, effectivePreviewGray, item.ExtraRotate, _cmbDarkness.SelectedIndex);
         }
 
         private int GetSelectedQualityDpi()
@@ -684,7 +744,11 @@ namespace PdfSplitApp
             SaveCurrentSettings();
             string paperKey = GetSelectedPaperKey();
             SizeF baseIn = GetPaperSizeInches(paperKey);
-            bool grayscale = _chkGrayscale.Checked;
+            bool userForcedGray = _chkGrayscale.Checked;
+            // NEVER override a printer driver default B&W setting back to Color!
+            // If user checked Grayscale OR driver default (or Properties) is already Monochrome -> use crisp 8bpp true-black K ink!
+            bool driverIsMono = DetectPrinterDriverMonochrome(printerName, _devModeBytes);
+            bool effectiveGray = userForcedGray || driverIsMono;
             int darknessMode = Math.Max(0, Math.Min(2, _cmbDarkness.SelectedIndex));
             int targetDpiSetting = GetSelectedQualityDpi();
             int copies = (int)_numCopies.Value;
@@ -726,7 +790,7 @@ namespace PdfSplitApp
                     if (raw == null) return null;
                     // Adobe-style print polish: snaps dirty scan paper to pure white (skip ink = FAST!),
                     // deepens text strokes to pure jet-black K ink (DARK & CRISP!), and keeps colors vibrant!
-                    Bitmap enhanced = EnhanceForPrint(raw, darknessMode, grayscale);
+                    Bitmap enhanced = EnhanceForPrint(raw, darknessMode, effectiveGray);
                     enhanced.SetResolution(Math.Max(72f, enhanced.Width / Math.Max(0.1f, dwIn)),
                                            Math.Max(72f, enhanced.Height / Math.Max(0.1f, dhIn)));
                     return enhanced;
@@ -775,8 +839,10 @@ namespace PdfSplitApp
                             finally { Marshal.FreeHGlobal(pDm); }
                         }
 
-                        // Set pure Monochrome on driver when Grayscale is checked (forces HP Pigment Black K ink = 2-3x faster!)
-                        pd.DefaultPageSettings.Color = !grayscale;
+                        // Respect printer driver B&W default! ONLY force Color=false when user checked Grayscale or driver is Mono.
+                        // NEVER overwrite a driver's default B&W setting with Color=true!
+                        if (userForcedGray)
+                            pd.DefaultPageSettings.Color = false;
 
                         PaperKind targetKind = GetPaperKind(paperKey);
                         foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
@@ -794,7 +860,9 @@ namespace PdfSplitApp
                                 SizeF pOut; bool isLand; float dw, dh; int pct;
                                 ComputePageLayout(it, baseIn, out pOut, out isLand, out dw, out dh, out pct);
                                 qe.PageSettings.Landscape = isLand;
-                                qe.PageSettings.Color = !grayscale;
+                                // ONLY force Monochrome when requested; leave Color untouched so driver's own B&W setting is 100% honored!
+                                if (effectiveGray)
+                                    qe.PageSettings.Color = false;
                             }
                         };
 
