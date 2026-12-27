@@ -7,6 +7,7 @@ using System.Drawing.Printing;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -85,13 +86,44 @@ namespace PdfSplitApp
         [DllImport("winspool.drv", EntryPoint = "DocumentPropertiesW", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int DocumentProperties(IntPtr hwnd, IntPtr hPrinter, string pDeviceName, IntPtr pDevModeOutput, IntPtr pDevModeInput, int fMode);
 
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+        [DllImport("gdi32.dll")]
+        private static extern int SaveDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern bool RestoreDC(IntPtr hdc, int nSavedDC);
+        [DllImport("gdi32.dll")]
+        private static extern int SetMapMode(IntPtr hdc, int iMode);
+        [DllImport("gdi32.dll")]
+        private static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+        [DllImport("gdi32.dll")]
+        private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
+        [DllImport("gdi32.dll")]
+        private static extern int StretchDIBits(IntPtr hdc, int xDest, int yDest, int destWidth, int destHeight,
+            int xSrc, int ySrc, int srcWidth, int srcHeight, byte[] lpBits, byte[] lpbmi, uint iUsage, uint rop);
+
         private const int DM_OUT_BUFFER = 2;
         private const int DM_IN_BUFFER = 8;
         private const int DM_IN_PROMPT = 4;
+        private const int GDI_HORZRES = 8;
+        private const int GDI_VERTRES = 10;
+        private const int GDI_RASTERCAPS = 38;
+        private const int GDI_LOGPIXELSX = 88;
+        private const int GDI_LOGPIXELSY = 90;
+        private const int GDI_PHYSICALWIDTH = 110;
+        private const int GDI_PHYSICALHEIGHT = 111;
+        private const int GDI_PHYSICALOFFSETX = 112;
+        private const int GDI_PHYSICALOFFSETY = 113;
+        private const int GDI_RC_STRETCHDIB = 0x2000;
+        private const int GDI_MM_TEXT = 1;
+        private const int GDI_HALFTONE = 4;
+        private const uint GDI_DIB_RGB_COLORS = 0;
+        private const uint GDI_SRCCOPY = 0x00CC0020;
 
         private readonly List<GridCardModel> _items;
         private readonly int _currentItemIndex;
         private readonly Func<GridCardModel, int, Bitmap> _renderSliceBitmap;
+        private readonly Func<GridCardModel, int, int, bool, bool, PrintScratchSlot, PrintPageBuffer> _prepareFastPrintPage;
         private readonly string _docTitle;
         private readonly SavedPrintSettings _settings;
         private byte[] _devModeBytes = null;
@@ -144,11 +176,19 @@ namespace PdfSplitApp
         private readonly Dictionary<string, Bitmap> _previewCache = new Dictionary<string, Bitmap>();
 
         public PrintDialogForm(List<GridCardModel> outputItems, int currentItemIndex, string docTitle, Func<GridCardModel, int, Bitmap> renderSliceBitmap)
+            : this(outputItems, currentItemIndex, docTitle, renderSliceBitmap, null)
+        {
+        }
+
+        public PrintDialogForm(List<GridCardModel> outputItems, int currentItemIndex, string docTitle,
+            Func<GridCardModel, int, Bitmap> renderSliceBitmap,
+            Func<GridCardModel, int, int, bool, bool, PrintScratchSlot, PrintPageBuffer> prepareFastPrintPage)
         {
             _items = outputItems ?? new List<GridCardModel>();
             _currentItemIndex = Math.Max(0, Math.Min(Math.Max(0, _items.Count - 1), currentItemIndex));
             _docTitle = string.IsNullOrEmpty(docTitle) ? "PDF Document" : docTitle;
             _renderSliceBitmap = renderSliceBitmap;
+            _prepareFastPrintPage = prepareFastPrintPage;
             _settings = SavedPrintSettings.Load();
 
             Text = "Print — " + _docTitle;
@@ -904,12 +944,14 @@ namespace PdfSplitApp
             {
                 Exception printErr = null;
                 bool wasCancelled = false;
+                // Two reusable scratch slots (ping-pong) so 60+ page jobs keep flat RAM with minimal GC pressure!
+                var slots = new PrintScratchSlot[] { new PrintScratchSlot(), new PrintScratchSlot() };
                 // Double-buffered background prefetch: render page N+1 WHILE page N is spooling to the printer!
-                Bitmap prefetchedBmp = null;
+                PrintPageBuffer prefetchedBuf = null;
                 int prefetchedIdx = -1;
                 System.Threading.ManualResetEvent prefetchDone = null;
 
-                Func<int, Bitmap> preparePage = (idx) =>
+                Func<int, PrintPageBuffer> preparePage = (idx) =>
                 {
                     var it = _items[toPrint[idx]];
                     SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
@@ -920,14 +962,43 @@ namespace PdfSplitApp
                     float unrotHIn = swapped ? dwIn : dhIn;
                     int maxPxW = targetDpiSetting >= 600 ? 5400 : (targetDpiSetting <= 200 ? 2400 : 3600);
                     int targetPxW = Math.Min(maxPxW, Math.Max(800, (int)Math.Round(unrotWIn * targetDpiSetting)));
+                    bool allowRawDib = (it.ExtraRotate == 0);
+                    var slot = slots[idx & 1];
+
+                    if (_prepareFastPrintPage != null)
+                    {
+                        PrintPageBuffer fastBuf = _prepareFastPrintPage(it, targetPxW, darknessMode, effectiveGray, allowRawDib, slot);
+                        if (fastBuf != null)
+                        {
+                            fastBuf.UnrotWIn = unrotWIn;
+                            fastBuf.UnrotHIn = unrotHIn;
+                            if (fastBuf.FallbackBitmap != null)
+                            {
+                                fastBuf.FallbackBitmap.SetResolution(
+                                    Math.Max(72f, fastBuf.FallbackBitmap.Width / Math.Max(0.1f, unrotWIn)),
+                                    Math.Max(72f, fastBuf.FallbackBitmap.Height / Math.Max(0.1f, unrotHIn)));
+                            }
+                            return fastBuf;
+                        }
+                    }
+
                     Bitmap raw = _renderSliceBitmap(it, targetPxW);
                     if (raw == null) return null;
                     // Adobe-style print polish: snaps dirty scan paper to pure white (skip ink = FAST!),
                     // deepens text strokes to pure jet-black K ink (DARK & CRISP!), and keeps colors vibrant!
                     Bitmap enhanced = EnhanceForPrint(raw, darknessMode, effectiveGray);
+                    if (allowRawDib)
+                    {
+                        PrintPageBuffer dibBuf = BitmapToDibBuffer(enhanced, effectiveGray, slot, unrotWIn, unrotHIn);
+                        if (dibBuf != null)
+                        {
+                            enhanced.Dispose();
+                            return dibBuf;
+                        }
+                    }
                     enhanced.SetResolution(Math.Max(72f, enhanced.Width / Math.Max(0.1f, unrotWIn)),
                                            Math.Max(72f, enhanced.Height / Math.Max(0.1f, unrotHIn)));
-                    return enhanced;
+                    return new PrintPageBuffer { FallbackBitmap = enhanced, UnrotWIn = unrotWIn, UnrotHIn = unrotHIn };
                 };
 
                 Action<int> kickPrefetch = (nextIdx) =>
@@ -942,11 +1013,11 @@ namespace PdfSplitApp
                         {
                             if (!_cancelRequested)
                             {
-                                prefetchedBmp = preparePage(captureIdx);
+                                prefetchedBuf = preparePage(captureIdx);
                                 prefetchedIdx = captureIdx;
                             }
                         }
-                        catch { prefetchedBmp = null; prefetchedIdx = -1; }
+                        catch { prefetchedBuf = null; prefetchedIdx = -1; }
                         finally
                         {
                             try { ev.Set(); } catch (ObjectDisposedException) { }
@@ -1030,20 +1101,20 @@ namespace PdfSplitApp
                                 catch { }
                             }
 
-                            Bitmap bmp = null;
+                            PrintPageBuffer pageBuf = null;
                             if (prefetchDone != null)
                             {
                                 prefetchDone.WaitOne();
                                 prefetchDone.Dispose();
                                 prefetchDone = null;
-                                if (prefetchedIdx == jobIdx) bmp = prefetchedBmp;
-                                else if (prefetchedBmp != null) prefetchedBmp.Dispose();
-                                prefetchedBmp = null;
+                                if (prefetchedIdx == jobIdx) pageBuf = prefetchedBuf;
+                                else if (prefetchedBuf != null) prefetchedBuf.Dispose();
+                                prefetchedBuf = null;
                                 prefetchedIdx = -1;
                             }
-                            if (bmp == null) bmp = preparePage(jobIdx);
+                            if (pageBuf == null) pageBuf = preparePage(jobIdx);
 
-                            // Start rendering page N+1 IMMEDIATELY while page N streams into HP Smart Tank spooler!
+                            // Start rendering page N+1 IMMEDIATELY (into the alternate ping-pong slot) while page N spools!
                             if (!_cancelRequested && jobIdx + 1 < totalJobs)
                                 kickPrefetch(jobIdx + 1);
 
@@ -1052,44 +1123,57 @@ namespace PdfSplitApp
                             ComputePageLayoutCore(it, baseIn, orientModeSnap, sizingModeSnap, customScaleSnap, marginXSnap, marginYSnap,
                                 out pOut, out isLand, out dwIn, out dhIn, out pct);
 
-                            using (bmp)
+                            using (pageBuf)
                             {
-                                if (bmp != null)
+                                if (pageBuf != null)
                                 {
-                                    var g = pe.Graphics;
-                                    g.CompositingMode = CompositingMode.SourceCopy;
-                                    g.CompositingQuality = CompositingQuality.HighSpeed;
-                                    g.InterpolationMode = InterpolationMode.Bilinear;
-                                    g.PixelOffsetMode = PixelOffsetMode.Half;
-                                    g.SmoothingMode = SmoothingMode.None;
-
-                                    // Compensate physical HardMarginX/Y so output sits millimeter-centered like Adobe Acrobat!
-                                    float hardX = pe.PageSettings.HardMarginX;
-                                    float hardY = pe.PageSettings.HardMarginY;
-                                    float w100 = dwIn * 100f;
-                                    float h100 = dhIn * 100f;
-                                    float px = (pe.PageBounds.Width - w100) * 0.5f - hardX;
-                                    float py = (pe.PageBounds.Height - h100) * 0.5f - hardY;
-
-                                    var gs = g.Save();
-                                    float cx = px + w100 * 0.5f;
-                                    float cy = py + h100 * 0.5f;
-                                    bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
-                                    float rw = swapped ? h100 : w100;
-                                    float rh = swapped ? w100 : h100;
-                                    var drawR = new Rectangle((int)Math.Round(cx - rw * 0.5f), (int)Math.Round(cy - rh * 0.5f),
-                                        Math.Max(1, (int)Math.Round(rw)), Math.Max(1, (int)Math.Round(rh)));
-
-                                    if (it.ExtraRotate != 0)
+                                    bool drawnFast = false;
+                                    if (it.ExtraRotate == 0 && pageBuf.DibBits != null && pageBuf.BmpInfoHeader != null && pageBuf.Width > 0 && pageBuf.Height > 0)
                                     {
-                                        g.TranslateTransform(cx, cy);
-                                        g.RotateTransform(it.ExtraRotate);
-                                        g.TranslateTransform(-cx, -cy);
+                                        drawnFast = TryDrawDibToPrinter(pe, pageBuf, dwIn, dhIn);
                                     }
 
-                                    // Image is already enhanced + pure 8bpp grayscale (if B&W) or rich RGB24 (if Color)!
-                                    g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
-                                    g.Restore(gs);
+                                    if (!drawnFast)
+                                    {
+                                        Bitmap bmp = pageBuf.GetOrCreateFallbackBitmap();
+                                        if (bmp != null)
+                                        {
+                                            var g = pe.Graphics;
+                                            g.CompositingMode = CompositingMode.SourceCopy;
+                                            g.CompositingQuality = CompositingQuality.HighSpeed;
+                                            g.InterpolationMode = InterpolationMode.Bilinear;
+                                            g.PixelOffsetMode = PixelOffsetMode.Half;
+                                            g.SmoothingMode = SmoothingMode.None;
+
+                                            // Compensate physical HardMarginX/Y so output sits millimeter-centered like Adobe Acrobat!
+                                            float hardX = pe.PageSettings.HardMarginX;
+                                            float hardY = pe.PageSettings.HardMarginY;
+                                            float w100 = dwIn * 100f;
+                                            float h100 = dhIn * 100f;
+                                            float px = (pe.PageBounds.Width - w100) * 0.5f - hardX;
+                                            float py = (pe.PageBounds.Height - h100) * 0.5f - hardY;
+
+                                            var gs = g.Save();
+                                            float cx = px + w100 * 0.5f;
+                                            float cy = py + h100 * 0.5f;
+                                            bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
+                                            float rw = swapped ? h100 : w100;
+                                            float rh = swapped ? w100 : h100;
+                                            var drawR = new Rectangle((int)Math.Round(cx - rw * 0.5f), (int)Math.Round(cy - rh * 0.5f),
+                                                Math.Max(1, (int)Math.Round(rw)), Math.Max(1, (int)Math.Round(rh)));
+
+                                            if (it.ExtraRotate != 0)
+                                            {
+                                                g.TranslateTransform(cx, cy);
+                                                g.RotateTransform(it.ExtraRotate);
+                                                g.TranslateTransform(-cx, -cy);
+                                            }
+
+                                            // Image is already enhanced + pure 8bpp grayscale (if B&W) or rich RGB24 (if Color)!
+                                            g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
+                                            g.Restore(gs);
+                                        }
+                                    }
                                 }
                             }
 
@@ -1116,7 +1200,7 @@ namespace PdfSplitApp
                         }
                         catch { }
                     }
-                    if (prefetchedBmp != null) { try { prefetchedBmp.Dispose(); } catch { } }
+                    if (prefetchedBuf != null) { try { prefetchedBuf.Dispose(); } catch { } }
                     _isPrinting = false;
                     if (!IsDisposed && IsHandleCreated)
                     {
@@ -1158,38 +1242,95 @@ namespace PdfSplitApp
             });
         }
 
-        /// <summary>
-        /// Adobe-grade inkjet print enhancement via fast LockBits LUT:
-        /// - Snaps dirty/cream scanned paper cleanly to PURE WHITE (255,255,255) -> printer skips blank ink & runs MUCH faster!
-        /// - Deepens faint gray text/stamps/signatures into rich crisp black -> triggers HP Pigment Black (K) ink!
-        /// - Preserves colorful stamps, red watermarks & blue ink naturally in Color mode!
-        /// - Converts B&W mode into true Format8bppIndexed grayscale (3x smaller spool file & pure K channel!).
-        /// </summary>
-        internal static Bitmap EnhanceForPrint(Bitmap src, int darknessMode, bool grayscale)
+        private static bool TryDrawDibToPrinter(PrintPageEventArgs pe, PrintPageBuffer buf, float dwIn, float dhIn)
         {
-            if (src == null) return null;
-            int w = src.Width;
-            int h = src.Height;
-
-            // Ensure 24bppRgb working copy
-            Bitmap work = src;
-            bool ownWork = false;
-            if (src.PixelFormat != PixelFormat.Format24bppRgb)
+            IntPtr hdc = IntPtr.Zero;
+            int saved = 0;
+            try
             {
-                work = new Bitmap(w, h, PixelFormat.Format24bppRgb);
-                using (var g = Graphics.FromImage(work))
-                {
-                    g.Clear(Color.White);
-                    g.CompositingMode = CompositingMode.SourceCopy;
-                    g.DrawImageUnscaled(src, 0, 0);
-                }
-                src.Dispose();
-                ownWork = true;
-            }
+                hdc = pe.Graphics.GetHdc();
+                int rasterCaps = GetDeviceCaps(hdc, GDI_RASTERCAPS);
+                if ((rasterCaps & GDI_RC_STRETCHDIB) == 0) return false;
 
-            // Build blazing-fast 256-entry tone curve LUT!
-            // darknessMode: 0=Normal, 1=Crisp Dark (Adobe default), 2=Extra Dark (faded scans)
-            byte[] lut = new byte[256];
+                int dpiX = GetDeviceCaps(hdc, GDI_LOGPIXELSX);
+                int dpiY = GetDeviceCaps(hdc, GDI_LOGPIXELSY);
+                if (dpiX <= 0 || dpiY <= 0) return false;
+
+                int physW = GetDeviceCaps(hdc, GDI_PHYSICALWIDTH);
+                int physH = GetDeviceCaps(hdc, GDI_PHYSICALHEIGHT);
+                int offX = GetDeviceCaps(hdc, GDI_PHYSICALOFFSETX);
+                int offY = GetDeviceCaps(hdc, GDI_PHYSICALOFFSETY);
+                if (physW <= 0 || physH <= 0)
+                {
+                    physW = GetDeviceCaps(hdc, GDI_HORZRES);
+                    physH = GetDeviceCaps(hdc, GDI_VERTRES);
+                    offX = 0;
+                    offY = 0;
+                }
+
+                float wPx = dwIn * dpiX;
+                float hPx = dhIn * dpiY;
+                int destX = (int)Math.Round((physW - wPx) * 0.5f - offX);
+                int destY = (int)Math.Round((physH - hPx) * 0.5f - offY);
+                int destW = Math.Max(1, (int)Math.Round(wPx));
+                int destH = Math.Max(1, (int)Math.Round(hPx));
+
+                saved = SaveDC(hdc);
+                SetMapMode(hdc, GDI_MM_TEXT);
+                SetStretchBltMode(hdc, GDI_HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, IntPtr.Zero);
+
+                int rc = StretchDIBits(hdc, destX, destY, destW, destH,
+                    0, 0, buf.Width, buf.Height,
+                    buf.DibBits, buf.BmpInfoHeader, GDI_DIB_RGB_COLORS, GDI_SRCCOPY);
+                return rc > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hdc != IntPtr.Zero)
+                {
+                    if (saved != 0) { try { RestoreDC(hdc, saved); } catch { } }
+                    try { pe.Graphics.ReleaseHdc(hdc); } catch { }
+                }
+            }
+        }
+
+        internal static bool TryParseUncompressedBmp(byte[] bmp, int byteLen, out int dataOff, out int width, out int absHeight, out bool topDown, out int bppBytes, out int srcStride)
+        {
+            dataOff = 0; width = 0; absHeight = 0; topDown = false; bppBytes = 0; srcStride = 0;
+            if (bmp == null || byteLen < 54 || byteLen > bmp.Length) return false;
+            if (bmp[0] != (byte)'B' || bmp[1] != (byte)'M') return false;
+            int dibSize = BitConverter.ToInt32(bmp, 14);
+            if (dibSize < 40) return false;
+            int comp = BitConverter.ToInt32(bmp, 30);
+            if (comp != 0) return false; // BI_RGB only
+            int bpp = BitConverter.ToInt16(bmp, 28);
+            if (bpp != 24 && bpp != 32) return false;
+            int w = BitConverter.ToInt32(bmp, 18);
+            int h = BitConverter.ToInt32(bmp, 22);
+            if (w <= 0 || h == 0 || h == int.MinValue) return false;
+            int ah = Math.Abs(h);
+            int dOff = BitConverter.ToInt32(bmp, 10);
+            int bB = bpp / 8;
+            long strideL = ((long)w * bB + 3L) & ~3L;
+            if (dOff < 14 + dibSize || strideL <= 0 || strideL > int.MaxValue) return false;
+            if ((long)dOff + strideL * ah > byteLen) return false;
+            dataOff = dOff;
+            width = w;
+            absHeight = ah;
+            topDown = h < 0;
+            bppBytes = bB;
+            srcStride = (int)strideL;
+            return true;
+        }
+
+        private static void BuildPrintLuts(int darknessMode, out byte[] lut, out byte[] colorLut, out int neutralSatMax)
+        {
+            lut = new byte[256];
             if (darknessMode == 0)
             {
                 for (int i = 0; i < 256; i++) lut[i] = (byte)i;
@@ -1207,12 +1348,268 @@ namespace PdfSplitApp
                     else
                     {
                         double norm = (i - blackPt) / span;
-                        // Gamma > 1 pushes mid-tone faint gray text DOWN toward pure dark black while keeping highlights crisp!
                         double dark = Math.Pow(norm, gamma);
                         lut[i] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(dark * 255.0)));
                     }
                 }
             }
+
+            colorLut = null;
+            neutralSatMax = darknessMode == 2 ? 32 : 24;
+            if (darknessMode > 0)
+            {
+                colorLut = new byte[256];
+                double cGamma = darknessMode == 2 ? 1.18 : 1.08;
+                double cWhite = darknessMode == 2 ? 242.0 : 248.0;
+                for (int i = 0; i < 256; i++)
+                {
+                    double v = Math.Min(1.0, i / cWhite);
+                    colorLut[i] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(v, cGamma) * 255.0)));
+                }
+            }
+        }
+
+        private static byte[] BuildBitmapInfoHeader(int w, int h, bool grayscale, int imageBytes)
+        {
+            byte[] bmi = new byte[grayscale ? (40 + 256 * 4) : 40];
+            BitConverter.GetBytes(40).CopyTo(bmi, 0);
+            BitConverter.GetBytes(w).CopyTo(bmi, 4);
+            BitConverter.GetBytes(h).CopyTo(bmi, 8); // positive = universal bottom-up BI_RGB
+            BitConverter.GetBytes((short)1).CopyTo(bmi, 12);
+            BitConverter.GetBytes((short)(grayscale ? 8 : 24)).CopyTo(bmi, 14);
+            BitConverter.GetBytes(imageBytes).CopyTo(bmi, 20);
+            if (grayscale)
+            {
+                BitConverter.GetBytes(256).CopyTo(bmi, 32);
+                for (int i = 0; i < 256; i++)
+                {
+                    int o = 40 + i * 4;
+                    bmi[o] = (byte)i;
+                    bmi[o + 1] = (byte)i;
+                    bmi[o + 2] = (byte)i;
+                }
+            }
+            return bmi;
+        }
+
+        /// <summary>
+        /// Zero-Bitmap fast path: converts raw WinRT BMP bytes directly into an enhanced bottom-up DIB
+        /// (8bpp grayscale or 24bpp RGB) across all CPU cores with buffer reuse!
+        /// </summary>
+        internal static PrintPageBuffer EnhanceRawBmpToDib(byte[] bmp, int byteLen, int darknessMode, bool grayscale, PrintScratchSlot slot)
+        {
+            int dataOff, w, h, bppBytes, srcStride;
+            bool topDown;
+            if (!TryParseUncompressedBmp(bmp, byteLen, out dataOff, out w, out h, out topDown, out bppBytes, out srcStride))
+                return null;
+
+            int dstStride = grayscale ? ((w + 3) & ~3) : ((w * 3 + 3) & ~3);
+            long totalL = (long)dstStride * h;
+            if (totalL <= 0 || totalL > 512L * 1024 * 1024) return null;
+            int totalBytes = (int)totalL;
+
+            byte[] dst;
+            if (slot != null)
+            {
+                if (slot.DibBits == null || slot.DibBits.Length < totalBytes)
+                    slot.DibBits = new byte[totalBytes];
+                dst = slot.DibBits;
+            }
+            else
+            {
+                dst = new byte[totalBytes];
+            }
+
+            byte[] lut, colorLut;
+            int neutralSatMax;
+            BuildPrintLuts(darknessMode, out lut, out colorLut, out neutralSatMax);
+
+            if (grayscale)
+            {
+                Parallel.For(0, h, y =>
+                {
+                    int srcY = topDown ? (h - 1 - y) : y;
+                    int sp = dataOff + srcY * srcStride;
+                    int dp = y * dstStride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int lum = (bmp[sp + 2] * 77 + bmp[sp + 1] * 150 + bmp[sp] * 29) >> 8;
+                        dst[dp + x] = lut[lum];
+                        sp += bppBytes;
+                    }
+                });
+            }
+            else if (darknessMode == 0)
+            {
+                if (!topDown && bppBytes == 3 && srcStride == dstStride)
+                {
+                    Buffer.BlockCopy(bmp, dataOff, dst, 0, totalBytes);
+                }
+                else
+                {
+                    int rowBytes = w * 3;
+                    Parallel.For(0, h, y =>
+                    {
+                        int srcY = topDown ? (h - 1 - y) : y;
+                        int sp = dataOff + srcY * srcStride;
+                        int dp = y * dstStride;
+                        if (bppBytes == 3)
+                        {
+                            Buffer.BlockCopy(bmp, sp, dst, dp, rowBytes);
+                        }
+                        else
+                        {
+                            for (int x = 0; x < w; x++)
+                            {
+                                dst[dp] = bmp[sp];
+                                dst[dp + 1] = bmp[sp + 1];
+                                dst[dp + 2] = bmp[sp + 2];
+                                sp += bppBytes;
+                                dp += 3;
+                            }
+                        }
+                    });
+                }
+            }
+            else
+            {
+                Parallel.For(0, h, y =>
+                {
+                    int srcY = topDown ? (h - 1 - y) : y;
+                    int sp = dataOff + srcY * srcStride;
+                    int dp = y * dstStride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        byte b = bmp[sp];
+                        byte g = bmp[sp + 1];
+                        byte r = bmp[sp + 2];
+                        int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        int sat = maxC - minC;
+                        int lum = (r * 77 + g * 150 + b * 29) >> 8;
+
+                        if (sat <= neutralSatMax)
+                        {
+                            byte v = lut[lum];
+                            dst[dp] = v; dst[dp + 1] = v; dst[dp + 2] = v;
+                        }
+                        else if (lum >= 242 && sat <= 40)
+                        {
+                            dst[dp] = 255; dst[dp + 1] = 255; dst[dp + 2] = 255;
+                        }
+                        else
+                        {
+                            dst[dp] = colorLut[b]; dst[dp + 1] = colorLut[g]; dst[dp + 2] = colorLut[r];
+                        }
+                        sp += bppBytes;
+                        dp += 3;
+                    }
+                });
+            }
+
+            return new PrintPageBuffer
+            {
+                DibBits = dst,
+                BmpInfoHeader = BuildBitmapInfoHeader(w, h, grayscale, totalBytes),
+                Width = w,
+                Height = h,
+                IsGrayscale = grayscale
+            };
+        }
+
+        internal static PrintPageBuffer BitmapToDibBuffer(Bitmap bmp, bool grayscale, PrintScratchSlot slot, float unrotWIn, float unrotHIn)
+        {
+            if (bmp == null) return null;
+            int w = bmp.Width;
+            int h = bmp.Height;
+            PixelFormat expected = grayscale ? PixelFormat.Format8bppIndexed : PixelFormat.Format24bppRgb;
+            if (bmp.PixelFormat != expected) return null;
+
+            int rowBytes = grayscale ? w : (w * 3);
+            int dstStride = (rowBytes + 3) & ~3;
+            long totalL = (long)dstStride * h;
+            if (totalL <= 0 || totalL > 512L * 1024 * 1024) return null;
+            int totalBytes = (int)totalL;
+
+            byte[] dst;
+            if (slot != null)
+            {
+                if (slot.DibBits == null || slot.DibBits.Length < totalBytes)
+                    slot.DibBits = new byte[totalBytes];
+                dst = slot.DibBits;
+            }
+            else
+            {
+                dst = new byte[totalBytes];
+            }
+
+            var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, expected);
+            try
+            {
+                int srcStride = bd.Stride;
+                int copyTotal = Math.Abs(srcStride) * h;
+                if (srcStride > 0)
+                {
+                    byte[] rawAll = new byte[copyTotal];
+                    Marshal.Copy(bd.Scan0, rawAll, 0, copyTotal);
+                    Parallel.For(0, h, y =>
+                    {
+                        Buffer.BlockCopy(rawAll, (h - 1 - y) * srcStride, dst, y * dstStride, rowBytes);
+                    });
+                }
+                else
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        IntPtr ps = new IntPtr(bd.Scan0.ToInt64() + (long)(h - 1 - y) * srcStride);
+                        Marshal.Copy(ps, dst, y * dstStride, rowBytes);
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+
+            return new PrintPageBuffer
+            {
+                DibBits = dst,
+                BmpInfoHeader = BuildBitmapInfoHeader(w, h, grayscale, totalBytes),
+                Width = w,
+                Height = h,
+                IsGrayscale = grayscale,
+                UnrotWIn = unrotWIn,
+                UnrotHIn = unrotHIn
+            };
+        }
+
+        /// <summary>
+        /// Adobe-grade inkjet print enhancement via parallel bulk-buffer LUT:
+        /// - Snaps dirty/cream scanned paper cleanly to PURE WHITE (255,255,255) -> printer skips blank ink & runs MUCH faster!
+        /// - Deepens faint gray text/stamps/signatures into rich crisp black -> triggers HP Pigment Black (K) ink!
+        /// - Preserves colorful stamps, red watermarks & blue ink naturally in Color mode!
+        /// - Converts B&W mode into true Format8bppIndexed grayscale (3x smaller spool file & pure K channel!).
+        /// </summary>
+        internal static Bitmap EnhanceForPrint(Bitmap src, int darknessMode, bool grayscale)
+        {
+            if (src == null) return null;
+            int w = src.Width;
+            int h = src.Height;
+
+            // Ensure 24bppRgb working copy
+            Bitmap work = src;
+            if (src.PixelFormat != PixelFormat.Format24bppRgb)
+            {
+                work = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+                using (var g = Graphics.FromImage(work))
+                {
+                    g.Clear(Color.White);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImageUnscaled(src, 0, 0);
+                }
+                src.Dispose();
+            }
+
+            byte[] lut, colorLut;
+            int neutralSatMax;
+            BuildPrintLuts(darknessMode, out lut, out colorLut, out neutralSatMax);
 
             if (grayscale)
             {
@@ -1227,23 +1624,23 @@ namespace PdfSplitApp
                 var bdDst = dst8.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
                 try
                 {
-                    int srcRowLen = w * 3;
-                    byte[] sRow = new byte[srcRowLen];
-                    byte[] dRow = new byte[w];
-                    for (int y = 0; y < h; y++)
+                    int srcStride = bdSrc.Stride;
+                    int dstStride = bdDst.Stride;
+                    byte[] sAll = new byte[srcStride * h];
+                    byte[] dAll = new byte[dstStride * h];
+                    Marshal.Copy(bdSrc.Scan0, sAll, 0, sAll.Length);
+                    Parallel.For(0, h, y =>
                     {
-                        IntPtr ps = new IntPtr(bdSrc.Scan0.ToInt64() + (long)y * bdSrc.Stride);
-                        IntPtr pd = new IntPtr(bdDst.Scan0.ToInt64() + (long)y * bdDst.Stride);
-                        Marshal.Copy(ps, sRow, 0, srcRowLen);
-                        int p = 0;
+                        int p = y * srcStride;
+                        int dp = y * dstStride;
                         for (int x = 0; x < w; x++)
                         {
-                            int lum = (sRow[p + 2] * 77 + sRow[p + 1] * 150 + sRow[p] * 29) >> 8;
-                            dRow[x] = lut[lum];
+                            int lum = (sAll[p + 2] * 77 + sAll[p + 1] * 150 + sAll[p] * 29) >> 8;
+                            dAll[dp + x] = lut[lum];
                             p += 3;
                         }
-                        Marshal.Copy(dRow, 0, pd, w);
-                    }
+                    });
+                    Marshal.Copy(dAll, 0, bdDst.Scan0, dAll.Length);
                 }
                 finally
                 {
@@ -1259,63 +1656,46 @@ namespace PdfSplitApp
                 return work;
             }
 
-            // Color Mode with Adobe Crisp Dark / Extra Dark (ZERO Math.Pow inside pixel loop -> 25x faster!):
-            byte[] colorLut = new byte[256];
-            double cGamma = darknessMode == 2 ? 1.18 : 1.08;
-            double cWhite = darknessMode == 2 ? 242.0 : 248.0;
-            for (int i = 0; i < 256; i++)
-            {
-                double v = Math.Min(1.0, i / cWhite);
-                colorLut[i] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(v, cGamma) * 255.0)));
-            }
-
             var rectC = new Rectangle(0, 0, w, h);
             var bd = work.LockBits(rectC, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
             try
             {
+                int stride = bd.Stride;
                 int rowLen = w * 3;
-                byte[] row = new byte[rowLen];
-                int neutralSatMax = darknessMode == 2 ? 32 : 24;
-                for (int y = 0; y < h; y++)
+                byte[] all = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, all, 0, all.Length);
+                Parallel.For(0, h, y =>
                 {
-                    IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
-                    Marshal.Copy(ptr, row, 0, rowLen);
-                    for (int x = 0; x < rowLen; x += 3)
+                    int baseOff = y * stride;
+                    int endOff = baseOff + rowLen;
+                    for (int p = baseOff; p < endOff; p += 3)
                     {
-                        byte b = row[x];
-                        byte g = row[x + 1];
-                        byte r = row[x + 2];
-                        int maxC = Math.Max(r, Math.Max(g, b));
-                        int minC = Math.Min(r, Math.Min(g, b));
+                        byte b = all[p];
+                        byte g = all[p + 1];
+                        byte r = all[p + 2];
+                        int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
                         int sat = maxC - minC;
                         int lum = (r * 77 + g * 150 + b * 29) >> 8;
 
                         if (sat <= neutralSatMax)
                         {
-                            // Pure neutral grayscale output (R == G == B) so HP Smart Tank fires PURE PIGMENT BLACK (K) ink!
                             byte v = lut[lum];
-                            row[x] = v;
-                            row[x + 1] = v;
-                            row[x + 2] = v;
+                            all[p] = v; all[p + 1] = v; all[p + 2] = v;
                         }
                         else if (lum >= 242 && sat <= 40)
                         {
-                            // Snap tiny yellow/cream scanner noise straight to pure white paper
-                            row[x] = 255; row[x + 1] = 255; row[x + 2] = 255;
+                            all[p] = 255; all[p + 1] = 255; all[p + 2] = 255;
                         }
                         else
                         {
-                            // Keep colorful stamps, red watermarks & blue signatures VIVID (O(1) LUT lookup!)
-                            row[x] = colorLut[b];
-                            row[x + 1] = colorLut[g];
-                            row[x + 2] = colorLut[r];
+                            all[p] = colorLut[b]; all[p + 1] = colorLut[g]; all[p + 2] = colorLut[r];
                         }
                     }
-                    Marshal.Copy(row, 0, ptr, rowLen);
-                }
+                });
+                Marshal.Copy(all, 0, bd.Scan0, all.Length);
             }
             finally { work.UnlockBits(bd); }
-            if (ownWork) return work;
             return work;
         }
 
@@ -1343,6 +1723,81 @@ namespace PdfSplitApp
                 new float[] { 0, 0, 0, 1, 0 },
                 new float[] { 0, 0, 0, 0, 1 }
             });
+        }
+    }
+
+    internal sealed class PrintScratchSlot
+    {
+        public byte[] RawBmp;
+        public byte[] DibBits;
+    }
+
+    internal sealed class PrintPageBuffer : IDisposable
+    {
+        public byte[] DibBits;
+        public byte[] BmpInfoHeader;
+        public int Width;
+        public int Height;
+        public bool IsGrayscale;
+        public float UnrotWIn;
+        public float UnrotHIn;
+        public Bitmap FallbackBitmap;
+
+        public Bitmap GetOrCreateFallbackBitmap()
+        {
+            if (FallbackBitmap != null) return FallbackBitmap;
+            if (DibBits == null || Width <= 0 || Height <= 0) return null;
+
+            PixelFormat fmt = IsGrayscale ? PixelFormat.Format8bppIndexed : PixelFormat.Format24bppRgb;
+            var bmp = new Bitmap(Width, Height, fmt);
+            if (IsGrayscale)
+            {
+                var pal = bmp.Palette;
+                for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
+                bmp.Palette = pal;
+            }
+            int rowBytes = IsGrayscale ? Width : (Width * 3);
+            int srcStride = (rowBytes + 3) & ~3;
+            var bd = bmp.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, fmt);
+            try
+            {
+                int dstStride = bd.Stride;
+                int h = Height;
+                if (dstStride > 0)
+                {
+                    byte[] outAll = new byte[dstStride * h];
+                    Parallel.For(0, h, y =>
+                    {
+                        Buffer.BlockCopy(DibBits, (h - 1 - y) * srcStride, outAll, y * dstStride, rowBytes);
+                    });
+                    Marshal.Copy(outAll, 0, bd.Scan0, outAll.Length);
+                }
+                else
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        IntPtr pd = new IntPtr(bd.Scan0.ToInt64() + (long)y * dstStride);
+                        Marshal.Copy(DibBits, (h - 1 - y) * srcStride, pd, rowBytes);
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+            bmp.SetResolution(Math.Max(72f, Width / Math.Max(0.1f, UnrotWIn)),
+                              Math.Max(72f, Height / Math.Max(0.1f, UnrotHIn)));
+            FallbackBitmap = bmp;
+            return bmp;
+        }
+
+        public void Dispose()
+        {
+            if (FallbackBitmap != null)
+            {
+                try { FallbackBitmap.Dispose(); } catch { }
+                FallbackBitmap = null;
+            }
+            // Note: DibBits is intentionally NOT cleared here so PrintScratchSlot can reuse it across pages.
+            DibBits = null;
+            BmpInfoHeader = null;
         }
     }
 
