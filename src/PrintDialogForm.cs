@@ -1082,16 +1082,15 @@ namespace PdfSplitApp
                         }
                         else
                         {
-                            // Keep colorful stamps/blue signatures rich & vibrant with proportional luminance boost!
-                            byte newLum = lut[lum];
-                            if (lum > 0 && newLum != lum)
-                            {
-                                double ratio = (double)newLum / lum;
-                                if (ratio > 1.25) ratio = 1.25;
-                                row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(b * ratio)));
-                                row[x + 1] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(g * ratio)));
-                                row[x + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(r * ratio)));
-                            }
+                            // Keep colorful stamps, red watermarks & blue signatures VIVID (gentle contrast only, zero darkening to brown!)
+                            double cGamma = darknessMode == 2 ? 1.18 : 1.08;
+                            double cWhite = darknessMode == 2 ? 242.0 : 248.0;
+                            double br = Math.Min(1.0, b / cWhite);
+                            double gr = Math.Min(1.0, g / cWhite);
+                            double rr = Math.Min(1.0, r / cWhite);
+                            row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(br, cGamma) * 255.0)));
+                            row[x + 1] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(gr, cGamma) * 255.0)));
+                            row[x + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(Math.Pow(rr, cGamma) * 255.0)));
                         }
                     }
                     Marshal.Copy(row, 0, ptr, rowLen);
