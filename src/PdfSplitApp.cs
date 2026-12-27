@@ -2450,14 +2450,16 @@ namespace PdfSplitApp
         {
             var sel = _canvas.GetSelectedImageClone();
             if (sel == null) return;
-            Canvas_OnAreaCopied(sel, false);
+            try { Canvas_OnAreaCopied(sel, false); }
+            finally { sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { } }
         }
 
         private void CutSelectedImageAction()
         {
             var sel = _canvas.GetSelectedImageClone();
             if (sel == null) return;
-            Canvas_OnAreaCopied(sel, true);
+            try { Canvas_OnAreaCopied(sel, true); }
+            finally { sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { } }
             _canvas.DeleteSelectedAnnotation();
         }
 
@@ -2465,8 +2467,10 @@ namespace PdfSplitApp
         {
             var sel = _canvas.GetSelectedImageClone();
             if (sel == null) return;
-            sel.XPts += 14f;
-            sel.YPts += 14f;
+            double pageW = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? _loadedPages[_currentPage].Info.VisualWidthPts : 600.0;
+            double pageH = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? _loadedPages[_currentPage].Info.VisualHeightPts : 800.0;
+            sel.XPts = Math.Max(2f, Math.Min(Math.Max(2f, (float)pageW - sel.WidthPts - 2f), sel.XPts + 14f));
+            sel.YPts = Math.Max(2f, Math.Min(Math.Max(2f, (float)pageH - sel.HeightPts - 2f), sel.YPts + 14f));
             _canvas.InsertImageAnnotation(sel);
             RebuildAnnotOptionsPanel();
         }
@@ -2682,10 +2686,18 @@ namespace PdfSplitApp
                 dlg.AcceptButton = btnOk;
                 dlg.CancelButton = btnCancel;
                 dlg.Controls.AddRange(new Control[] { lbl, num, btnOk, btnCancel });
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                {
+                    sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { }
+                    return;
+                }
 
                 int targetPage = (int)num.Value - 1;
-                if (targetPage == _currentPage && moveNotCopy) return;
+                if (targetPage == _currentPage && moveNotCopy)
+                {
+                    sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { }
+                    return;
+                }
                 if (moveNotCopy) _canvas.DeleteSelectedAnnotation();
 
                 var dstSt = GetOrCreateState(targetPage);
@@ -2694,6 +2706,7 @@ namespace PdfSplitApp
                 double th = _loadedPages[targetPage].Info.VisualHeightPts;
                 sel.XPts = Math.Max(4f, Math.Min(Math.Max(4f, (float)tw - sel.WidthPts - 4f), sel.XPts));
                 sel.YPts = Math.Max(4f, Math.Min(Math.Max(4f, (float)th - sel.HeightPts - 4f), sel.YPts));
+                sel.InvalidateCache();
                 dstSt.Annotations.Images.Add(sel);
                 _currentPage = targetPage;
                 ShowCurrentPage(true);
@@ -5235,7 +5248,9 @@ namespace PdfSplitApp
         private void ClearCurrentPageCuts()
         {
             if (_processing || _currentPage < 0) return;
+            _canvas.CommitActiveTextEdit();
             var st = GetOrCreateState(_currentPage);
+            st.EnsureSync();
             bool hasChanges = st.Cuts.Count > 0 || st.SliceRotations[0] != 0 || st.SliceDeleted[0] || !st.SliceCrops[0].IsZero || (st.Annotations != null && st.Annotations.HasAny);
             if (!hasChanges) return;
 
@@ -5490,6 +5505,7 @@ namespace PdfSplitApp
             }
 
             var curSt = GetOrCreateState(_currentPage);
+            curSt.EnsureSync();
             int pageCuts = curSt.Cuts.Count;
             string delSuffix = totalDeleted > 0 ? ("  •  " + totalDeleted + " deleted") : "";
             string srcSuffix = activeDocs.Count > 1 ? ("  •  " + activeDocs.Count + " files") : "";

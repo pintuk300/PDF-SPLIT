@@ -1893,10 +1893,19 @@ namespace PdfSplitApp
                     }
                     else
                     {
-                        // Unicode / Hindi / Devanagari OR Indian Handwriting Font -> crisp high-DPI transparent raster with /SMask!
-                        float scale = EmbeddedFontRegistry.IsHandwritingFont(ta.FontFamily) ? 4.0f : 3.0f; // 288 DPI razor-sharp handwriting!
-                        int pw = Math.Max(8, (int)Math.Ceiling((bPts.Width + 6f) * scale));
-                        int ph = Math.Max(8, (int)Math.Ceiling((bPts.Height + 6f) * scale));
+                        // Unicode / Hindi / Devanagari OR Handwriting Font -> crisp high-DPI transparent raster with /SMask!
+                        float padL = isHandwriting ? Math.Max(4f, ta.FontSizePts * 0.45f) : 2f;
+                        float padT = isHandwriting ? Math.Max(4f, ta.FontSizePts * 0.30f) : 2f;
+                        float padR = isHandwriting ? Math.Max(6f, ta.FontSizePts * 0.60f) : 4f;
+                        float padB = isHandwriting ? Math.Max(6f, ta.FontSizePts * 0.45f) : 4f;
+                        float rawWPts = bPts.Width + padL + padR;
+                        float rawHPts = bPts.Height + padT + padB;
+                        float scale = isHandwriting ? 4.0f : 3.0f; // 288 DPI razor-sharp handwriting!
+                        // Safety cap so huge multi-line 72pt text never triggers OutOfMemoryException
+                        float maxDimPts = Math.Max(1f, Math.Max(rawWPts, rawHPts));
+                        if (maxDimPts * scale > 3200f) scale = Math.Max(0.25f, 3200f / maxDimPts);
+                        int pw = Math.Max(8, (int)Math.Ceiling(rawWPts * scale));
+                        int ph = Math.Max(8, (int)Math.Ceiling(rawHPts * scale));
                         using (var tbmp = new Bitmap(pw, ph, PixelFormat.Format32bppArgb))
                         {
                             using (var tg = Graphics.FromImage(tbmp))
@@ -1907,7 +1916,7 @@ namespace PdfSplitApp
                                 using (var fnt = ta.CreateFont(scale))
                                 using (var br = new SolidBrush(ta.Color))
                                 {
-                                    tg.DrawString(ta.Text, fnt, br, 2f * scale, 2f * scale, StringFormat.GenericTypographic);
+                                    tg.DrawString(ta.Text, fnt, br, padL * scale, padT * scale, StringFormat.GenericTypographic);
                                 }
                             }
                             byte[] rgbZ, alphaZ;
@@ -1923,8 +1932,8 @@ namespace PdfSplitApp
                             });
                             double wPts = pw / (double)scale;
                             double hPts = ph / (double)scale;
-                            double xOut = (ta.XPts - 2f) - sliceVx0;
-                            double yOut = sliceVyBot - ((ta.YPts - 2f) + hPts);
+                            double xOut = (ta.XPts - padL) - sliceVx0;
+                            double yOut = sliceVyBot - ((ta.YPts - padT) + hPts);
                             sb.AppendFormat(CultureInfo.InvariantCulture,
                                 "q\n{0:0.###} 0 0 {1:0.###} {2:0.###} {3:0.###} cm\n/{4} Do\nQ\n",
                                 wPts, hPts, xOut, yOut, imName);
