@@ -709,8 +709,18 @@ namespace PdfSplitApp
             }
             else if (_rbShrink.Checked)
             {
-                // Adobe exact rule: ONLY shrink if larger than printable area; NEVER enlarge smaller pages!
-                finalScale = (pageWIn > availW || pageHIn > availH) ? fitScale : 1.0;
+                // Global Adobe rule + clean 0.10 in extra safe inner margin when shrinking oversized pages
+                // (never enlarges smaller pages; prevents border/stamp clipping on A3/Legal/oversized scans -> ~1-2% under Fit!)
+                if (pageWIn > availW || pageHIn > availH)
+                {
+                    double shrinkAvailW = Math.Max(0.5, availW - 0.20);
+                    double shrinkAvailH = Math.Max(0.5, availH - 0.20);
+                    finalScale = Math.Min(shrinkAvailW / pageWIn, shrinkAvailH / pageHIn);
+                }
+                else
+                {
+                    finalScale = 1.0;
+                }
             }
             else if (_rbCustom.Checked)
             {
@@ -890,15 +900,18 @@ namespace PdfSplitApp
                     var it = _items[toPrint[idx]];
                     SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
                     ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
-                    int maxPxW = targetDpiSetting >= 600 ? 4800 : (targetDpiSetting <= 200 ? 1750 : 2550);
-                    int targetPxW = Math.Min(maxPxW, Math.Max(800, (int)Math.Round(dwIn * targetDpiSetting)));
+                    bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
+                    float unrotWIn = swapped ? dhIn : dwIn;
+                    float unrotHIn = swapped ? dwIn : dhIn;
+                    int maxPxW = targetDpiSetting >= 600 ? 5400 : (targetDpiSetting <= 200 ? 2400 : 3600);
+                    int targetPxW = Math.Min(maxPxW, Math.Max(800, (int)Math.Round(unrotWIn * targetDpiSetting)));
                     Bitmap raw = _renderSliceBitmap(it, targetPxW);
                     if (raw == null) return null;
                     // Adobe-style print polish: snaps dirty scan paper to pure white (skip ink = FAST!),
                     // deepens text strokes to pure jet-black K ink (DARK & CRISP!), and keeps colors vibrant!
                     Bitmap enhanced = EnhanceForPrint(raw, darknessMode, effectiveGray);
-                    enhanced.SetResolution(Math.Max(72f, enhanced.Width / Math.Max(0.1f, dwIn)),
-                                           Math.Max(72f, enhanced.Height / Math.Max(0.1f, dhIn)));
+                    enhanced.SetResolution(Math.Max(72f, enhanced.Width / Math.Max(0.1f, unrotWIn)),
+                                           Math.Max(72f, enhanced.Height / Math.Max(0.1f, unrotHIn)));
                     return enhanced;
                 };
 
