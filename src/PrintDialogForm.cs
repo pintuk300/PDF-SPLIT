@@ -680,37 +680,46 @@ namespace PdfSplitApp
 
         private void ComputePageLayout(GridCardModel item, SizeF basePaperIn, out SizeF paperOutIn, out bool isLandscape, out float drawWIn, out float drawHIn, out int scalePct)
         {
+            int orientMode = _rbPortrait.Checked ? 1 : (_rbLandscape.Checked ? 2 : 0);
+            int sizingMode = _rbActual.Checked ? 1 : (_rbShrink.Checked ? 2 : (_rbCustom.Checked ? 3 : 0));
+            double customScalePct = (double)_numCustomScale.Value;
+            ComputePageLayoutCore(item, basePaperIn, orientMode, sizingMode, customScalePct, _marginXIn, _marginYIn,
+                out paperOutIn, out isLandscape, out drawWIn, out drawHIn, out scalePct);
+        }
+
+        private static void ComputePageLayoutCore(GridCardModel item, SizeF basePaperIn, int orientMode, int sizingMode, double customScalePct,
+            float marginXIn, float marginYIn, out SizeF paperOutIn, out bool isLandscape, out float drawWIn, out float drawHIn, out int scalePct)
+        {
             double wPts = Math.Max(1.0, item.PageWidthPts - item.Crop.Left - item.Crop.Right);
             double hPts = Math.Max(1.0, (item.YBotPts - item.YTopPts) - item.Crop.Top - item.Crop.Bottom);
             bool swapped = (item.ExtraRotate == 90 || item.ExtraRotate == 270);
             double dispWPts = swapped ? hPts : wPts;
             double dispHPts = swapped ? wPts : hPts;
 
-            if (_rbPortrait.Checked) isLandscape = false;
-            else if (_rbLandscape.Checked) isLandscape = true;
+            if (orientMode == 1) isLandscape = false;
+            else if (orientMode == 2) isLandscape = true;
             else isLandscape = dispWPts > dispHPts;
 
             paperOutIn = isLandscape ? new SizeF(basePaperIn.Height, basePaperIn.Width) : basePaperIn;
             double pageWIn = dispWPts / 72.0;
             double pageHIn = dispHPts / 72.0;
 
-            // Use selected printer's ACTUAL printable margins (e.g. HP Smart Tank 530: ~0.12 in per side, not hardcoded 0.18 in!)
-            float mx = isLandscape ? _marginYIn : _marginXIn;
-            float my = isLandscape ? _marginXIn : _marginYIn;
+            // Use selected printer's ACTUAL printable margins (e.g. HP Smart Tank 530: ~0.12 in per side)
+            float mx = isLandscape ? marginYIn : marginXIn;
+            float my = isLandscape ? marginXIn : marginYIn;
             double availW = Math.Max(0.5, paperOutIn.Width - mx * 2.0);
             double availH = Math.Max(0.5, paperOutIn.Height - my * 2.0);
             double fitScale = Math.Min(availW / pageWIn, availH / pageHIn);
 
             double finalScale;
-            if (_rbActual.Checked)
+            if (sizingMode == 1)
             {
-                // Exact 1:1 physical inches (100%)
+                // Actual size: exact 1:1 physical inches (100%)
                 finalScale = 1.0;
             }
-            else if (_rbShrink.Checked)
+            else if (sizingMode == 2)
             {
-                // Global Adobe rule + clean 0.10 in extra safe inner margin when shrinking oversized pages
-                // (never enlarges smaller pages; prevents border/stamp clipping on A3/Legal/oversized scans -> ~1-2% under Fit!)
+                // Shrink oversized pages: global Adobe rule + clean 0.10 in safe inner margin (never enlarges smaller pages!)
                 if (pageWIn > availW || pageHIn > availH)
                 {
                     double shrinkAvailW = Math.Max(0.5, availW - 0.20);
@@ -722,9 +731,9 @@ namespace PdfSplitApp
                     finalScale = 1.0;
                 }
             }
-            else if (_rbCustom.Checked)
+            else if (sizingMode == 3)
             {
-                finalScale = (double)_numCustomScale.Value / 100.0;
+                finalScale = customScalePct / 100.0;
             }
             else
             {
@@ -867,6 +876,11 @@ namespace PdfSplitApp
             bool effectiveGray = userForcedGray || driverIsMono;
             int darknessMode = Math.Max(0, Math.Min(2, _cmbDarkness.SelectedIndex));
             int targetDpiSetting = GetSelectedQualityDpi();
+            int orientModeSnap = _rbPortrait.Checked ? 1 : (_rbLandscape.Checked ? 2 : 0);
+            int sizingModeSnap = _rbActual.Checked ? 1 : (_rbShrink.Checked ? 2 : (_rbCustom.Checked ? 3 : 0));
+            double customScaleSnap = (double)_numCustomScale.Value;
+            float marginXSnap = _marginXIn;
+            float marginYSnap = _marginYIn;
             int copies = (int)_numCopies.Value;
             var toPrint = new List<int>(_resolvedIndices);
             byte[] devModeCopy = _devModeBytes != null ? (byte[])_devModeBytes.Clone() : null;
@@ -899,7 +913,8 @@ namespace PdfSplitApp
                 {
                     var it = _items[toPrint[idx]];
                     SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
-                    ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
+                    ComputePageLayoutCore(it, baseIn, orientModeSnap, sizingModeSnap, customScaleSnap, marginXSnap, marginYSnap,
+                        out pOut, out isLand, out dwIn, out dhIn, out pct);
                     bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
                     float unrotWIn = swapped ? dhIn : dwIn;
                     float unrotHIn = swapped ? dwIn : dhIn;
@@ -932,7 +947,10 @@ namespace PdfSplitApp
                             }
                         }
                         catch { prefetchedBmp = null; prefetchedIdx = -1; }
-                        finally { ev.Set(); }
+                        finally
+                        {
+                            try { ev.Set(); } catch (ObjectDisposedException) { }
+                        }
                     });
                 };
 
@@ -981,7 +999,8 @@ namespace PdfSplitApp
                             {
                                 var it = _items[toPrint[jobIdx]];
                                 SizeF pOut; bool isLand; float dw, dh; int pct;
-                                ComputePageLayout(it, baseIn, out pOut, out isLand, out dw, out dh, out pct);
+                                ComputePageLayoutCore(it, baseIn, orientModeSnap, sizingModeSnap, customScaleSnap, marginXSnap, marginYSnap,
+                                    out pOut, out isLand, out dw, out dh, out pct);
                                 qe.PageSettings.Landscape = isLand;
                                 // ONLY force Monochrome when requested; leave Color untouched so driver's own B&W setting is 100% honored!
                                 if (effectiveGray)
@@ -1030,7 +1049,8 @@ namespace PdfSplitApp
 
                             var it = _items[toPrint[jobIdx]];
                             SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
-                            ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
+                            ComputePageLayoutCore(it, baseIn, orientModeSnap, sizingModeSnap, customScaleSnap, marginXSnap, marginYSnap,
+                                out pOut, out isLand, out dwIn, out dhIn, out pct);
 
                             using (bmp)
                             {
@@ -1089,7 +1109,12 @@ namespace PdfSplitApp
                 {
                     if (prefetchDone != null)
                     {
-                        try { prefetchDone.WaitOne(2000); prefetchDone.Dispose(); } catch { }
+                        try
+                        {
+                            bool finished = prefetchDone.WaitOne(5000);
+                            if (finished) prefetchDone.Dispose();
+                        }
+                        catch { }
                     }
                     if (prefetchedBmp != null) { try { prefetchedBmp.Dispose(); } catch { } }
                     _isPrinting = false;
