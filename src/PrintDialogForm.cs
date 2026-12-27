@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Printing;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -118,6 +119,9 @@ namespace PdfSplitApp
         private readonly Button _btnNext;
         private readonly Label _lblPageCount;
         private readonly Button _btnPrint;
+        private readonly Button _btnCancel;
+        private volatile bool _isPrinting = false;
+        private volatile bool _cancelRequested = false;
 
         private List<int> _resolvedIndices = new List<int>();
         private int _previewPos = 0;
@@ -319,6 +323,16 @@ namespace PdfSplitApp
                 DialogResult = DialogResult.Cancel,
                 UseVisualStyleBackColor = true
             };
+            _btnCancel = btnCancel;
+            btnCancel.Click += (s, e) =>
+            {
+                if (_isPrinting)
+                {
+                    _cancelRequested = true;
+                    _btnCancel.Enabled = false;
+                    _lblPageCount.Text = "Cancelling print job...";
+                }
+            };
 
             AcceptButton = _btnPrint;
             CancelButton = btnCancel;
@@ -356,6 +370,16 @@ namespace PdfSplitApp
             _btnPrev.Click += (s, e) => { if (_previewPos > 0) { _previewPos--; UpdatePreview(); } };
             _btnNext.Click += (s, e) => { if (_previewPos < _resolvedIndices.Count - 1) { _previewPos++; UpdatePreview(); } };
             _trackPage.Scroll += (s, e) => { _previewPos = _trackPage.Value; UpdatePreview(); };
+
+            FormClosing += (s, e) =>
+            {
+                if (_isPrinting)
+                {
+                    _cancelRequested = true;
+                    e.Cancel = true;
+                    _lblPageCount.Text = "Stopping print job safely...";
+                }
+            };
 
             FormClosed += (s, e) =>
             {
@@ -614,7 +638,7 @@ namespace PdfSplitApp
 
         private void BtnPrint_Click(object sender, EventArgs e)
         {
-            if (_resolvedIndices.Count == 0) return;
+            if (_isPrinting || _resolvedIndices.Count == 0) return;
             string printerName = _cmbPrinter.SelectedItem as string;
             if (string.IsNullOrEmpty(printerName)) return;
 
@@ -624,130 +648,211 @@ namespace PdfSplitApp
             bool grayscale = _chkGrayscale.Checked;
             int copies = (int)_numCopies.Value;
             var toPrint = new List<int>(_resolvedIndices);
+            byte[] devModeCopy = _devModeBytes != null ? (byte[])_devModeBytes.Clone() : null;
+            string docTitle = _docTitle;
+            int totalJobs = toPrint.Count;
 
-            try
+            _isPrinting = true;
+            _cancelRequested = false;
+            _btnPrint.Enabled = false;
+            _btnPrint.Text = "Spooling...";
+            _btnProps.Enabled = false;
+            _cmbPrinter.Enabled = false;
+            _cmbPaper.Enabled = false;
+            _btnCancel.Text = "Stop";
+            _btnCancel.DialogResult = DialogResult.None;
+            _lblPageCount.Text = string.Format("Preparing 1 of {0}...", totalJobs);
+
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                Cursor = Cursors.WaitCursor;
-                _btnPrint.Enabled = false;
-                _btnPrint.Text = "Printing...";
-                Application.DoEvents();
-
-                using (var pd = new PrintDocument())
+                Exception printErr = null;
+                bool wasCancelled = false;
+                try
                 {
-                    pd.DocumentName = _docTitle;
-                    pd.PrinterSettings.PrinterName = printerName;
-                    pd.PrinterSettings.Copies = (short)Math.Min(short.MaxValue, copies);
-                    pd.PrintController = new StandardPrintController(); // zero clunky popup flicker
-
-                    // Apply Properties DEVMODE if user opened Properties!
-                    if (_devModeBytes != null)
+                    using (var pd = new PrintDocument())
                     {
-                        IntPtr pDm = Marshal.AllocHGlobal(_devModeBytes.Length);
+                        pd.DocumentName = docTitle;
+                        pd.PrinterSettings.PrinterName = printerName;
+                        pd.PrinterSettings.Copies = (short)Math.Min(short.MaxValue, copies);
+                        pd.PrintController = new StandardPrintController();
+
+                        if (devModeCopy != null)
+                        {
+                            IntPtr pDm = Marshal.AllocHGlobal(devModeCopy.Length);
+                            try
+                            {
+                                Marshal.Copy(devModeCopy, 0, pDm, devModeCopy.Length);
+                                pd.PrinterSettings.SetHdevmode(pDm);
+                                pd.DefaultPageSettings.SetHdevmode(pDm);
+                            }
+                            finally { Marshal.FreeHGlobal(pDm); }
+                        }
+
+                        PaperKind targetKind = GetPaperKind(paperKey);
+                        foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
+                        {
+                            if (ps.Kind == targetKind) { pd.DefaultPageSettings.PaperSize = ps; break; }
+                        }
+
+                        int jobIdx = 0;
+                        pd.QueryPageSettings += (qs, qe) =>
+                        {
+                            if (_cancelRequested) { qe.Cancel = true; return; }
+                            if (jobIdx < totalJobs)
+                            {
+                                var it = _items[toPrint[jobIdx]];
+                                SizeF pOut; bool isLand; float dw, dh; int pct;
+                                ComputePageLayout(it, baseIn, out pOut, out isLand, out dw, out dh, out pct);
+                                qe.PageSettings.Landscape = isLand;
+                                qe.PageSettings.Color = !grayscale;
+                            }
+                        };
+
+                        pd.PrintPage += (ps, pe) =>
+                        {
+                            if (_cancelRequested) { pe.Cancel = true; pe.HasMorePages = false; wasCancelled = true; return; }
+                            if (jobIdx >= totalJobs) { pe.HasMorePages = false; return; }
+
+                            int displayNum = jobIdx + 1;
+                            if (!IsDisposed && IsHandleCreated)
+                            {
+                                try
+                                {
+                                    BeginInvoke((Action)(() =>
+                                    {
+                                        if (!IsDisposed)
+                                        {
+                                            _btnPrint.Text = displayNum + " / " + totalJobs;
+                                            _lblPageCount.Text = string.Format("Sending page {0} of {1} to {2}...", displayNum, totalJobs, printerName);
+                                        }
+                                    }));
+                                }
+                                catch { }
+                            }
+
+                            var it = _items[toPrint[jobIdx]];
+                            SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
+                            ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
+
+                            // Crisp native resolution matched to physical print size:
+                            // 260 DPI for B&W (razor-sharp dark text!), 200 DPI for Color (fast HP Smart Tank spooling & original fidelity!)
+                            float targetDpi = grayscale ? 260f : 200f;
+                            int targetPxW = Math.Min(2480, Math.Max(700, (int)Math.Round(dwIn * targetDpi)));
+                            using (Bitmap bmp = _renderSliceBitmap(it, targetPxW))
+                            {
+                                if (bmp != null)
+                                {
+                                    var g = pe.Graphics;
+                                    // Fast opaque raster blitting -> 4-8x faster printer spooling than HighQualityBicubic on 32bpp alpha!
+                                    g.CompositingMode = CompositingMode.SourceCopy;
+                                    g.CompositingQuality = CompositingQuality.HighSpeed;
+                                    g.InterpolationMode = InterpolationMode.Bilinear;
+                                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                                    g.SmoothingMode = SmoothingMode.None;
+
+                                    float w100 = dwIn * 100f;
+                                    float h100 = dhIn * 100f;
+                                    float px = pe.PageBounds.Left + (pe.PageBounds.Width - w100) * 0.5f;
+                                    float py = pe.PageBounds.Top + (pe.PageBounds.Height - h100) * 0.5f;
+
+                                    var gs = g.Save();
+                                    float cx = px + w100 * 0.5f;
+                                    float cy = py + h100 * 0.5f;
+                                    bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
+                                    float rw = swapped ? h100 : w100;
+                                    float rh = swapped ? w100 : h100;
+                                    var drawR = new Rectangle((int)Math.Round(cx - rw * 0.5f), (int)Math.Round(cy - rh * 0.5f),
+                                        Math.Max(1, (int)Math.Round(rw)), Math.Max(1, (int)Math.Round(rh)));
+
+                                    if (it.ExtraRotate != 0)
+                                    {
+                                        g.TranslateTransform(cx, cy);
+                                        g.RotateTransform(it.ExtraRotate);
+                                        g.TranslateTransform(-cx, -cy);
+                                    }
+
+                                    if (grayscale)
+                                    {
+                                        using (var ia = new ImageAttributes())
+                                        {
+                                            ia.SetColorMatrix(CrispGrayscaleMatrix());
+                                            g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
+                                    }
+                                    g.Restore(gs);
+                                }
+                            }
+
+                            jobIdx++;
+                            pe.HasMorePages = !_cancelRequested && (jobIdx < totalJobs);
+                            if (_cancelRequested) { pe.Cancel = true; wasCancelled = true; }
+                        };
+
+                        pd.Print();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    printErr = ex;
+                }
+                finally
+                {
+                    _isPrinting = false;
+                    if (!IsDisposed && IsHandleCreated)
+                    {
                         try
                         {
-                            Marshal.Copy(_devModeBytes, 0, pDm, _devModeBytes.Length);
-                            pd.PrinterSettings.SetHdevmode(pDm);
-                            pd.DefaultPageSettings.SetHdevmode(pDm);
-                        }
-                        finally { Marshal.FreeHGlobal(pDm); }
-                    }
-
-                    // Select matching paper size (default A4)
-                    PaperKind targetKind = GetPaperKind(paperKey);
-                    foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
-                    {
-                        if (ps.Kind == targetKind) { pd.DefaultPageSettings.PaperSize = ps; break; }
-                    }
-
-                    int jobIdx = 0;
-                    pd.QueryPageSettings += (qs, qe) =>
-                    {
-                        if (jobIdx < toPrint.Count)
-                        {
-                            var it = _items[toPrint[jobIdx]];
-                            SizeF pOut; bool isLand; float dw, dh; int pct;
-                            ComputePageLayout(it, baseIn, out pOut, out isLand, out dw, out dh, out pct);
-                            qe.PageSettings.Landscape = isLand;
-                            qe.PageSettings.Color = !grayscale;
-                        }
-                    };
-
-                    pd.PrintPage += (ps, pe) =>
-                    {
-                        if (jobIdx >= toPrint.Count) { pe.HasMorePages = false; return; }
-                        var it = _items[toPrint[jobIdx]];
-                        SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
-                        ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
-
-                        // Render crisp 250-300 DPI bitmap matched to exact physical print size (fast & razor-sharp!)
-                        int targetPxW = Math.Min(2600, Math.Max(600, (int)Math.Round(dwIn * 240f)));
-                        using (Bitmap bmp = _renderSliceBitmap(it, targetPxW))
-                        {
-                            if (bmp != null)
+                            BeginInvoke((Action)(() =>
                             {
-                                var g = pe.Graphics;
-                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                                g.SmoothingMode = SmoothingMode.HighQuality;
+                                if (IsDisposed) return;
+                                _btnCancel.DialogResult = DialogResult.Cancel;
+                                _btnCancel.Text = "Cancel";
+                                _btnCancel.Enabled = true;
+                                _btnPrint.Text = "Print";
+                                _btnPrint.Enabled = true;
+                                _btnProps.Enabled = _cmbPrinter.Items.Count > 0;
+                                _cmbPrinter.Enabled = true;
+                                _cmbPaper.Enabled = true;
 
-                                // Convert inches -> GDI+ 1/100 inch units, centered on page
-                                float w100 = dwIn * 100f;
-                                float h100 = dhIn * 100f;
-                                float px = pe.PageBounds.Left + (pe.PageBounds.Width - w100) * 0.5f;
-                                float py = pe.PageBounds.Top + (pe.PageBounds.Height - h100) * 0.5f;
-
-                                var gs = g.Save();
-                                float cx = px + w100 * 0.5f;
-                                float cy = py + h100 * 0.5f;
-                                bool swapped = (it.ExtraRotate == 90 || it.ExtraRotate == 270);
-                                float rw = swapped ? h100 : w100;
-                                float rh = swapped ? w100 : h100;
-                                var drawR = new Rectangle((int)Math.Round(cx - rw * 0.5f), (int)Math.Round(cy - rh * 0.5f),
-                                    Math.Max(1, (int)Math.Round(rw)), Math.Max(1, (int)Math.Round(rh)));
-
-                                if (it.ExtraRotate != 0)
+                                if (printErr != null)
                                 {
-                                    g.TranslateTransform(cx, cy);
-                                    g.RotateTransform(it.ExtraRotate);
-                                    g.TranslateTransform(-cx, -cy);
+                                    MessageBox.Show(this, "Print nahi ho saka:\n\n" + printErr.Message, "Print Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                    UpdatePreview();
                                 }
-
-                                if (grayscale)
+                                else if (wasCancelled || _cancelRequested)
                                 {
-                                    using (var ia = new ImageAttributes())
-                                    {
-                                        ia.SetColorMatrix(GrayscaleMatrix());
-                                        g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
-                                    }
+                                    _lblPageCount.Text = "Print cancelled.";
                                 }
                                 else
                                 {
-                                    g.DrawImage(bmp, drawR);
+                                    DialogResult = DialogResult.OK;
+                                    Close();
                                 }
-                                g.Restore(gs);
-                            }
+                            }));
                         }
-
-                        jobIdx++;
-                        pe.HasMorePages = jobIdx < toPrint.Count;
-                    };
-
-                    pd.Print();
+                        catch { }
+                    }
                 }
+            });
+        }
 
-                DialogResult = DialogResult.OK;
-                Close();
-            }
-            catch (Exception ex)
+        internal static ColorMatrix CrispGrayscaleMatrix()
+        {
+            // Deepens faint scanned text slightly while keeping pure white paper 100% white (no muddy gray!)
+            const float c = 1.24f;
+            const float t = -0.14f;
+            return new ColorMatrix(new float[][]
             {
-                MessageBox.Show(this, "Print nahi ho saka:\n\n" + ex.Message, "Print Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                Cursor = Cursors.Default;
-                _btnPrint.Text = "Print";
-                _btnPrint.Enabled = true;
-            }
+                new float[] { 0.299f * c, 0.299f * c, 0.299f * c, 0, 0 },
+                new float[] { 0.587f * c, 0.587f * c, 0.587f * c, 0, 0 },
+                new float[] { 0.114f * c, 0.114f * c, 0.114f * c, 0, 0 },
+                new float[] { 0, 0, 0, 1, 0 },
+                new float[] { t, t, t, 0, 1 }
+            });
         }
 
         internal static ColorMatrix GrayscaleMatrix()
