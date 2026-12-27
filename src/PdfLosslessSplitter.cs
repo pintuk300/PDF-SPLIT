@@ -2413,7 +2413,7 @@ namespace PdfSplitApp
 
         internal static byte[] ReencodeJpegCustom(byte[] raw, long quality, int maxDim, out int outW, out int outH)
         {
-            return ReencodeJpegCustomWithLimit(raw, quality, maxDim, raw != null ? raw.Length - 64 : 0, out outW, out outH);
+            return ReencodeJpegCustomWithLimit(raw, quality, maxDim, raw != null ? Math.Max(1, raw.Length - 64) : 1, out outW, out outH);
         }
 
         internal static byte[] ReencodeJpegCustomWithLimit(byte[] raw, long quality, int maxDim, int maxAllowedBytes, out int outW, out int outH)
@@ -2582,7 +2582,7 @@ namespace PdfSplitApp
                         ? Math.Abs(sz - midTarget)
                         : (sz > maxAllowed ? (1e12 + (sz - maxAllowed)) : (5e11 + (minDesired - sz)));
 
-                    if (score < bestScore || (bestSize >= origBytes && sz < bestSize))
+                    if (sz < origBytes && (score < bestScore || bestSize >= origBytes))
                     {
                         bestScore = score;
                         bestSize = sz;
@@ -2597,8 +2597,8 @@ namespace PdfSplitApp
                     if (inBand) break;
                     if (sz > maxAllowed)
                     {
-                        // Need stronger compression
-                        int jump = (sz > maxAllowed * 1.45) ? 2 : 1;
+                        // Need stronger compression (step by 1 on Low to avoid overshooting 10-25% band)
+                        int jump = (preset != PdfCompressPreset.Light && sz > maxAllowed * 1.45) ? 2 : 1;
                         idx = Math.Min(AdaptiveLadder.Length - 1, idx + jump);
                         if (tried.Contains(idx)) idx++;
                     }
@@ -2848,19 +2848,91 @@ namespace PdfSplitApp
 
                         if (!embeddedJpeg)
                         {
+                            bool isLossyImg = (compressPreset == PdfCompressPreset.Light || compressPreset == PdfCompressPreset.Balanced ||
+                                               compressPreset == PdfCompressPreset.Medium || compressPreset == PdfCompressPreset.Smallest);
                             int ow, oh;
                             byte[] zBytes;
                             ReadRawRgb24Flate(srcDoc.Bytes, srcDoc.ExifRotate, srcDoc.ExifFlipped, out ow, out oh, out zBytes);
+                            byte[] jpegBytes = null;
+                            int jw = ow, jh = oh;
+                            if (isLossyImg && customOpts != null)
+                            {
+                                string imgCk = "IMG:" + srcDoc.DocId;
+                                byte[] baseJpg = null;
+                                if (customOpts.DecodedImageCache != null)
+                                    customOpts.DecodedImageCache.TryGetValue(imgCk, out baseJpg);
+                                if (baseJpg == null)
+                                {
+                                    using (var ms = new MemoryStream(srcDoc.Bytes))
+                                    using (var rawImg = Image.FromStream(ms, false, false))
+                                    using (var b24 = new Bitmap(ow, oh, PixelFormat.Format24bppRgb))
+                                    {
+                                        using (var g = Graphics.FromImage(b24))
+                                        {
+                                            g.Clear(Color.White);
+                                            g.DrawImage(rawImg, 0, 0, rawImg.Width, rawImg.Height);
+                                        }
+                                        // Apply EXIF rotation/flip to match ReadRawRgb24Flate orientation
+                                        if (srcDoc.ExifRotate != 0 || srcDoc.ExifFlipped)
+                                        {
+                                            RotateFlipType rf = RotateFlipType.RotateNoneFlipNone;
+                                            if (srcDoc.ExifFlipped)
+                                            {
+                                                if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipX;
+                                                else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipX;
+                                                else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipX;
+                                                else rf = RotateFlipType.RotateNoneFlipX;
+                                            }
+                                            else
+                                            {
+                                                if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipNone;
+                                                else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipNone;
+                                                else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipNone;
+                                            }
+                                            if (rf != RotateFlipType.RotateNoneFlipNone) b24.RotateFlip(rf);
+                                        }
+                                        var codec = GetJpegCodec();
+                                        if (codec != null)
+                                        {
+                                            using (var ep = new EncoderParameters(1))
+                                            using (var oms = new MemoryStream())
+                                            {
+                                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                                                b24.Save(oms, codec, ep);
+                                                baseJpg = oms.ToArray();
+                                            }
+                                        }
+                                    }
+                                    if (baseJpg != null && customOpts.DecodedImageCache != null)
+                                        customOpts.DecodedImageCache[imgCk] = baseJpg;
+                                }
+                                if (baseJpg != null)
+                                {
+                                    jpegBytes = ReencodeJpegCustomWithLimit(baseJpg, customOpts.JpegQuality, customOpts.MaxImageDim, Math.Max(1, zBytes.Length - 64), out jw, out jh);
+                                }
+                            }
+
                             var imgDict = new PdfDict();
                             imgDict.Set("Type", new PdfName("XObject"));
                             imgDict.Set("Subtype", new PdfName("Image"));
-                            imgDict.Set("Width", new PdfNum(ow));
-                            imgDict.Set("Height", new PdfNum(oh));
                             imgDict.Set("BitsPerComponent", new PdfNum(8));
                             imgDict.Set("ColorSpace", new PdfName("DeviceRGB"));
-                            imgDict.Set("Filter", new PdfName("FlateDecode"));
-                            imgDict.Set("Length", new PdfNum(zBytes.Length));
-                            imgObjId = writer.AddObject(new PdfStream(imgDict, zBytes));
+                            if (jpegBytes != null && jpegBytes.Length < zBytes.Length)
+                            {
+                                imgDict.Set("Width", new PdfNum(jw));
+                                imgDict.Set("Height", new PdfNum(jh));
+                                imgDict.Set("Filter", new PdfName("DCTDecode"));
+                                imgDict.Set("Length", new PdfNum(jpegBytes.Length));
+                                imgObjId = writer.AddObject(new PdfStream(imgDict, jpegBytes));
+                            }
+                            else
+                            {
+                                imgDict.Set("Width", new PdfNum(ow));
+                                imgDict.Set("Height", new PdfNum(oh));
+                                imgDict.Set("Filter", new PdfName("FlateDecode"));
+                                imgDict.Set("Length", new PdfNum(zBytes.Length));
+                                imgObjId = writer.AddObject(new PdfStream(imgDict, zBytes));
+                            }
                             // EXIF was baked into pixels during decode
                             baseRot = 0;
                             rawW = vw;
@@ -3029,8 +3101,9 @@ namespace PdfSplitApp
                     writer.CurrentDocId = srcDoc.DocId;
                     var p = rPages[pspec.LocalPageIndex];
 
-                    // Smart bloated-vector page rasterization (ONLY during lossy adaptive compression when vecMode >= 1)
-                    if (customOpts != null && customOpts.VectorRasterMode > 0 && customOpts.PageRasterizer != null)
+                    // Smart bloated-vector page rasterization (skip mega-tall receipt pages >1800pt / >3.5:1 ratio to keep vector sharpness & avoid WinRT cap!)
+                    if (customOpts != null && customOpts.VectorRasterMode > 0 && customOpts.PageRasterizer != null &&
+                        p.VisualHeightPts <= 1800.0 && (p.VisualHeightPts / Math.Max(1.0, p.VisualWidthPts)) <= 3.5)
                     {
                         long contentBytes = GetPageContentStreamBytes(reader, p);
                         long threshold = customOpts.VectorRasterMode >= 2 ? (4 * 1024) : (32 * 1024);
@@ -3632,12 +3705,13 @@ namespace PdfSplitApp
                             else
                             {
                                 string ck = CurrentDocId + ":" + sourceObjId;
-                                if (CustomCompressOpts != null && CustomCompressOpts.DecodedImageCache != null)
+                                bool canCache = (sourceObjId > 0 && CustomCompressOpts != null && CustomCompressOpts.DecodedImageCache != null);
+                                if (canCache)
                                     CustomCompressOpts.DecodedImageCache.TryGetValue(ck, out srcJpeg);
                                 if (srcJpeg == null)
                                 {
                                     srcJpeg = DecodeImageStreamToInterimJpeg(src, _reader, fltName);
-                                    if (srcJpeg != null && CustomCompressOpts != null && CustomCompressOpts.DecodedImageCache != null)
+                                    if (srcJpeg != null && canCache)
                                         CustomCompressOpts.DecodedImageCache[ck] = srcJpeg;
                                 }
                             }

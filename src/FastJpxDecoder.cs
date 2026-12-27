@@ -528,7 +528,7 @@ namespace PdfSplitApp
                 int outH = ysiz - yosiz;
                 byte[] pixels = new byte[outW * outH * csiz];
 
-                Action<int, TileScratch> decodeOne = (tileIdx, sc) =>
+                Func<int, TileScratch, bool> decodeOne = (tileIdx, sc) =>
                 {
                     int tx = tileIdx % numTilesX;
                     int ty = tileIdx / numTilesX;
@@ -538,10 +538,10 @@ namespace PdfSplitApp
                     int ty1 = Math.Min(ytosiz + (ty + 1) * ytsiz, ysiz);
                     int tw = tx1 - tx0;
                     int th = ty1 - ty0;
-                    if (tw <= 0 || th <= 0) return;
+                    if (tw <= 0 || th <= 0) return true;
 
                     var parts = tileParts[tileIdx];
-                    if (parts.Count == 0) return;
+                    if (parts.Count == 0) return true;
 
                     byte[] srcBuf;
                     int srcOff, srcLen;
@@ -574,22 +574,38 @@ namespace PdfSplitApp
                         srcLen = total;
                     }
 
-                    DecodeTileInto(srcBuf, srcOff, srcLen, tx0, ty0, tx1, ty1, xosiz, yosiz, outW, csiz, compCod, pixels, sc);
+                    if (!DecodeTileInto(srcBuf, srcOff, srcLen, tx0, ty0, tx1, ty1, xosiz, yosiz, outW, csiz, compCod, pixels, sc))
+                        return false;
+                    return true;
                 };
 
+                int tileFailed = 0;
                 if (numTiles >= 4 && Environment.ProcessorCount > 1)
                 {
                     Parallel.For<TileScratch>(
                         0, numTiles,
                         () => new TileScratch(),
-                        (tileIdx, state, sc) => { decodeOne(tileIdx, sc); return sc; },
+                        (tileIdx, state, sc) =>
+                        {
+                            if (Volatile.Read(ref tileFailed) != 0) { state.Stop(); return sc; }
+                            if (!decodeOne(tileIdx, sc))
+                            {
+                                Volatile.Write(ref tileFailed, 1);
+                                state.Stop();
+                            }
+                            return sc;
+                        },
                         sc => { });
                 }
                 else
                 {
                     var sc = new TileScratch();
-                    for (int t = 0; t < numTiles; t++) decodeOne(t, sc);
+                    for (int t = 0; t < numTiles; t++)
+                    {
+                        if (!decodeOne(t, sc)) { tileFailed = 1; break; }
+                    }
                 }
+                if (tileFailed != 0) return false;
 
                 result = new DecodedImage
                 {
@@ -800,7 +816,7 @@ namespace PdfSplitApp
             public Resolution[] Res;
         }
 
-        private static void DecodeTileInto(byte[] tileBuf, int tileOff, int tileLen,
+        private static bool DecodeTileInto(byte[] tileBuf, int tileOff, int tileLen,
             int tx0, int ty0, int tx1, int ty1,
             int xosiz, int yosiz, int outW, int csiz, CompCoding[] compCod, byte[] pixels, TileScratch sc)
         {
@@ -839,6 +855,8 @@ namespace PdfSplitApp
                         pw = Math.Max(1, CeilDivPow2(rx1, ppx) - (rx0 >> ppx));
                         ph = Math.Max(1, CeilDivPow2(ry1, ppy) - (ry0 >> ppy));
                     }
+                    // Multi-precinct packet filtering isn't implemented yet: fall back cleanly to WinRT instead of corrupting output.
+                    if (pw > 1 || ph > 1) return false;
 
                     var res = new Resolution { X0 = rx0, Y0 = ry0, W = Math.Max(0, rx1 - rx0), H = Math.Max(0, ry1 - ry0), Pw = pw, Ph = ph };
                     if (r == 0)
@@ -1054,6 +1072,7 @@ namespace PdfSplitApp
                     }
                 }
             }
+            return true;
         }
 
         private static int GetMaxPrecincts(CompTile[] comps, int r)
