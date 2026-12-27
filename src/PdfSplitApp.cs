@@ -1929,7 +1929,7 @@ namespace PdfSplitApp
                     _textFontFamily = cmbFont.Text;
                     ApplyTextStyleChange();
                 };
-                _toolTip.SetToolTip(cmbFont, "Font Family — Includes 5 real Indian Handwriting fonts (English + Hindi)");
+                _toolTip.SetToolTip(cmbFont, "Font Family — Includes 6 real Handwriting fonts");
                 _annotOptions.Controls.Add(cmbFont);
 
                 // Editable dropdown: choose preset OR type ANY custom font size!

@@ -31,20 +31,22 @@ namespace PdfSplitApp
     {
         public static readonly string[] HandwritingFontNames = new string[]
         {
-            "Kalam",
-            "Dekko",
-            "Tillana",
-            "Playpen Sans Deva",
-            "Amita"
+            "Homemade Apple",
+            "Dawning of a New Day",
+            "Zeyada",
+            "Covered By Your Grace",
+            "Caveat",
+            "Beth Ellen"
         };
 
         private static readonly string[] ResourceNames = new string[]
         {
-            "PdfSplitApp.Fonts.Kalam-Regular.ttf",
-            "PdfSplitApp.Fonts.Dekko-Regular.ttf",
-            "PdfSplitApp.Fonts.Tillana-Regular.ttf",
-            "PdfSplitApp.Fonts.PlaypenSansDeva-Regular.ttf",
-            "PdfSplitApp.Fonts.Amita-Regular.ttf"
+            "PdfSplitApp.Fonts.HomemadeApple-Regular.ttf",
+            "PdfSplitApp.Fonts.DawningofaNewDay-Regular.ttf",
+            "PdfSplitApp.Fonts.Zeyada-Regular.ttf",
+            "PdfSplitApp.Fonts.CoveredByYourGrace-Regular.ttf",
+            "PdfSplitApp.Fonts.Caveat-Regular.ttf",
+            "PdfSplitApp.Fonts.BethEllen-Regular.ttf"
         };
 
         [DllImport("gdi32.dll")]
@@ -120,7 +122,7 @@ namespace PdfSplitApp
             EnsureLoaded();
             FontFamily ff;
             if (_families.TryGetValue(familyName, out ff)) return ff;
-            // Handle partial/alias match for variable font names (e.g. "Playpen Sans Deva")
+            // Handle partial/alias match for variable font names (e.g. "Caveat")
             foreach (var kv in _families)
             {
                 if (kv.Key.StartsWith(familyName, StringComparison.OrdinalIgnoreCase) ||

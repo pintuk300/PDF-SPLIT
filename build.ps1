@@ -30,11 +30,12 @@ $sources = @(
 )
 
 $fontResources = @(
-    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Kalam-Regular.ttf'),PdfSplitApp.Fonts.Kalam-Regular.ttf",
-    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Dekko-Regular.ttf'),PdfSplitApp.Fonts.Dekko-Regular.ttf",
-    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Tillana-Regular.ttf'),PdfSplitApp.Fonts.Tillana-Regular.ttf",
-    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\PlaypenSansDeva-Regular.ttf'),PdfSplitApp.Fonts.PlaypenSansDeva-Regular.ttf",
-    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Amita-Regular.ttf'),PdfSplitApp.Fonts.Amita-Regular.ttf"
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\HomemadeApple-Regular.ttf'),PdfSplitApp.Fonts.HomemadeApple-Regular.ttf",
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\DawningofaNewDay-Regular.ttf'),PdfSplitApp.Fonts.DawningofaNewDay-Regular.ttf",
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Zeyada-Regular.ttf'),PdfSplitApp.Fonts.Zeyada-Regular.ttf",
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\CoveredByYourGrace-Regular.ttf'),PdfSplitApp.Fonts.CoveredByYourGrace-Regular.ttf",
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\Caveat-Regular.ttf'),PdfSplitApp.Fonts.Caveat-Regular.ttf",
+    "/resource:$(Join-Path $PSScriptRoot 'src\fonts\BethEllen-Regular.ttf'),PdfSplitApp.Fonts.BethEllen-Regular.ttf"
 )
 
 & $csc /nologo /target:winexe /optimize+ /platform:x64 /out:$outExe $refs $fontResources $sources
