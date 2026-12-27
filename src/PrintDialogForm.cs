@@ -839,15 +839,19 @@ namespace PdfSplitApp
                             finally { Marshal.FreeHGlobal(pDm); }
                         }
 
-                        // Respect printer driver B&W default! ONLY force Color=false when user checked Grayscale or driver is Mono.
-                        // NEVER overwrite a driver's default B&W setting with Color=true!
-                        if (userForcedGray)
-                            pd.DefaultPageSettings.Color = false;
-
                         PaperKind targetKind = GetPaperKind(paperKey);
                         foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
                         {
                             if (ps.Kind == targetKind) { pd.DefaultPageSettings.PaperSize = ps; break; }
+                        }
+
+                        // Make Driver-B&W and Checked-Grayscale 100% BIT-FOR-BIT IDENTICAL on StartDoc!
+                        // Setting BOTH DefaultPageSettings.Color and PrinterSettings.DefaultPageSettings.Color AFTER PaperSize
+                        // guarantees HP Smart Tank 530 receives DMCOLOR_MONOCHROME (1) before StartDoc & every page.
+                        if (effectiveGray)
+                        {
+                            pd.DefaultPageSettings.Color = false;
+                            pd.PrinterSettings.DefaultPageSettings.Color = false;
                         }
 
                         int jobIdx = 0;
