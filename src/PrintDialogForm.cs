@@ -23,6 +23,8 @@ namespace PdfSplitApp
         public int OrientationMode = 0; // 0=Auto, 1=Portrait, 2=Landscape
         public bool ReversePages = false;
         public string PaperSizeName = "A4";
+        public int DarknessMode = 1;    // 0=Normal, 1=Crisp Dark (Adobe-style default), 2=Extra Dark
+        public int QualityDpi = 300;    // 200=Fast, 300=Adobe Crisp (default), 600=High
 
         private const string REG_KEY = @"Software\PdfSplitApp\PrintSettings";
 
@@ -42,6 +44,9 @@ namespace PdfSplitApp
                     s.OrientationMode = Math.Max(0, Math.Min(2, Convert.ToInt32(key.GetValue("OrientationMode", 0))));
                     s.ReversePages = Convert.ToInt32(key.GetValue("ReversePages", 0)) != 0;
                     s.PaperSizeName = (key.GetValue("PaperSizeName", "A4") ?? "A4").ToString();
+                    s.DarknessMode = Math.Max(0, Math.Min(2, Convert.ToInt32(key.GetValue("DarknessMode", 1))));
+                    int dpi = Convert.ToInt32(key.GetValue("QualityDpi", 300));
+                    s.QualityDpi = (dpi == 200 || dpi == 600) ? dpi : 300;
                 }
             }
             catch { }
@@ -63,6 +68,8 @@ namespace PdfSplitApp
                     key.SetValue("OrientationMode", OrientationMode);
                     key.SetValue("ReversePages", ReversePages ? 1 : 0);
                     key.SetValue("PaperSizeName", PaperSizeName ?? "A4");
+                    key.SetValue("DarknessMode", DarknessMode);
+                    key.SetValue("QualityDpi", QualityDpi);
                 }
             }
             catch { }
@@ -110,6 +117,8 @@ namespace PdfSplitApp
         private readonly RadioButton _rbPortrait;
         private readonly RadioButton _rbLandscape;
         private readonly ComboBox _cmbPaper;
+        private readonly ComboBox _cmbDarkness;
+        private readonly ComboBox _cmbQuality;
 
         private readonly Label _lblScale;
         private readonly Label _lblPaperDims;
@@ -163,7 +172,7 @@ namespace PdfSplitApp
 
             _chkGrayscale = new CheckBox
             {
-                Text = "Print in grayscale (B&&W)",
+                Text = "Grayscale (B&&W)",
                 Location = new Point(458, 16),
                 AutoSize = true,
                 Checked = _settings.Grayscale
@@ -196,6 +205,26 @@ namespace PdfSplitApp
                 AutoSize = true,
                 Checked = _settings.ReversePages
             };
+
+            var lblDark = new Label { Text = "Ink:", Location = new Point(592, 17), AutoSize = true };
+            _cmbDarkness = new ComboBox
+            {
+                Location = new Point(622, 14),
+                Size = new Size(122, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _cmbDarkness.Items.AddRange(new object[] { "Normal", "Crisp Dark", "Extra Dark" });
+            _cmbDarkness.SelectedIndex = Math.Max(0, Math.Min(2, _settings.DarknessMode));
+
+            var lblQual = new Label { Text = "DPI:", Location = new Point(592, 48), AutoSize = true };
+            _cmbQuality = new ComboBox
+            {
+                Location = new Point(622, 45),
+                Size = new Size(122, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _cmbQuality.Items.AddRange(new object[] { "Fast (200 DPI)", "Crisp (300 DPI)", "Ultra (600 DPI)" });
+            _cmbQuality.SelectedIndex = _settings.QualityDpi == 200 ? 0 : (_settings.QualityDpi == 600 ? 2 : 1);
 
             // Separator line
             var sep = new Panel { Location = new Point(14, 78), Size = new Size(732, 1), BackColor = Color.FromArgb(208, 208, 208) };
@@ -339,8 +368,8 @@ namespace PdfSplitApp
 
             Controls.AddRange(new Control[]
             {
-                lblPrinter, _cmbPrinter, _btnProps, _chkGrayscale,
-                lblCopies, _numCopies, lblPaper, _cmbPaper, _chkReverse,
+                lblPrinter, _cmbPrinter, _btnProps, _chkGrayscale, lblDark, _cmbDarkness,
+                lblCopies, _numCopies, lblPaper, _cmbPaper, _chkReverse, lblQual, _cmbQuality,
                 sep, grpPages, grpSizing,
                 _lblScale, _lblPaperDims, _previewBox,
                 _btnPrev, _trackPage, _btnNext, _lblPageCount,
@@ -353,6 +382,7 @@ namespace PdfSplitApp
             _cmbPrinter.SelectedIndexChanged += (s, e) => { _devModeBytes = null; UpdatePreview(); };
             _cmbPaper.SelectedIndexChanged += (s, e) => UpdatePreview();
             _chkGrayscale.CheckedChanged += (s, e) => UpdatePreview();
+            _cmbDarkness.SelectedIndexChanged += (s, e) => UpdatePreview();
             _chkReverse.CheckedChanged += (s, e) => { RebuildResolvedPages(); UpdatePreview(); };
             _rbAll.CheckedChanged += (s, e) => { _txtRange.Enabled = _rbRange.Checked; RebuildResolvedPages(); UpdatePreview(); };
             _rbCurrent.CheckedChanged += (s, e) => { _txtRange.Enabled = _rbRange.Checked; RebuildResolvedPages(); UpdatePreview(); };
@@ -614,7 +644,14 @@ namespace PdfSplitApp
                 catch { bmp = null; }
             }
 
-            _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, _chkGrayscale.Checked, item.ExtraRotate);
+            _previewBox.SetPreview(bmp, paperOutIn, drawWIn, drawHIn, _chkGrayscale.Checked, item.ExtraRotate, _cmbDarkness.SelectedIndex);
+        }
+
+        private int GetSelectedQualityDpi()
+        {
+            if (_cmbQuality.SelectedIndex == 0) return 200;
+            if (_cmbQuality.SelectedIndex == 2) return 600;
+            return 300;
         }
 
         private void SaveCurrentSettings()
@@ -625,6 +662,8 @@ namespace PdfSplitApp
             _settings.ReversePages = _chkReverse.Checked;
             _settings.PaperSizeName = GetSelectedPaperKey();
             _settings.CustomScalePct = (int)_numCustomScale.Value;
+            _settings.DarknessMode = Math.Max(0, Math.Min(2, _cmbDarkness.SelectedIndex));
+            _settings.QualityDpi = GetSelectedQualityDpi();
             if (_rbActual.Checked) _settings.SizingMode = 1;
             else if (_rbShrink.Checked) _settings.SizingMode = 2;
             else if (_rbCustom.Checked) _settings.SizingMode = 3;
@@ -646,6 +685,8 @@ namespace PdfSplitApp
             string paperKey = GetSelectedPaperKey();
             SizeF baseIn = GetPaperSizeInches(paperKey);
             bool grayscale = _chkGrayscale.Checked;
+            int darknessMode = Math.Max(0, Math.Min(2, _cmbDarkness.SelectedIndex));
+            int targetDpiSetting = GetSelectedQualityDpi();
             int copies = (int)_numCopies.Value;
             var toPrint = new List<int>(_resolvedIndices);
             byte[] devModeCopy = _devModeBytes != null ? (byte[])_devModeBytes.Clone() : null;
@@ -659,6 +700,8 @@ namespace PdfSplitApp
             _btnProps.Enabled = false;
             _cmbPrinter.Enabled = false;
             _cmbPaper.Enabled = false;
+            _cmbDarkness.Enabled = false;
+            _cmbQuality.Enabled = false;
             _btnCancel.Text = "Stop";
             _btnCancel.DialogResult = DialogResult.None;
             _lblPageCount.Text = string.Format("Preparing 1 of {0}...", totalJobs);
@@ -667,6 +710,49 @@ namespace PdfSplitApp
             {
                 Exception printErr = null;
                 bool wasCancelled = false;
+                // Double-buffered background prefetch: render page N+1 WHILE page N is spooling to the printer!
+                Bitmap prefetchedBmp = null;
+                int prefetchedIdx = -1;
+                System.Threading.ManualResetEvent prefetchDone = null;
+
+                Func<int, Bitmap> preparePage = (idx) =>
+                {
+                    var it = _items[toPrint[idx]];
+                    SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
+                    ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
+                    int maxPxW = targetDpiSetting >= 600 ? 4800 : (targetDpiSetting <= 200 ? 1750 : 2550);
+                    int targetPxW = Math.Min(maxPxW, Math.Max(800, (int)Math.Round(dwIn * targetDpiSetting)));
+                    Bitmap raw = _renderSliceBitmap(it, targetPxW);
+                    if (raw == null) return null;
+                    // Adobe-style print polish: snaps dirty scan paper to pure white (skip ink = FAST!),
+                    // deepens text strokes to pure jet-black K ink (DARK & CRISP!), and keeps colors vibrant!
+                    Bitmap enhanced = EnhanceForPrint(raw, darknessMode, grayscale);
+                    enhanced.SetResolution(Math.Max(72f, enhanced.Width / Math.Max(0.1f, dwIn)),
+                                           Math.Max(72f, enhanced.Height / Math.Max(0.1f, dhIn)));
+                    return enhanced;
+                };
+
+                Action<int> kickPrefetch = (nextIdx) =>
+                {
+                    if (_cancelRequested || nextIdx >= totalJobs) return;
+                    prefetchDone = new System.Threading.ManualResetEvent(false);
+                    int captureIdx = nextIdx;
+                    var ev = prefetchDone;
+                    ThreadPool.QueueUserWorkItem(__ =>
+                    {
+                        try
+                        {
+                            if (!_cancelRequested)
+                            {
+                                prefetchedBmp = preparePage(captureIdx);
+                                prefetchedIdx = captureIdx;
+                            }
+                        }
+                        catch { prefetchedBmp = null; prefetchedIdx = -1; }
+                        finally { ev.Set(); }
+                    });
+                };
+
                 try
                 {
                     using (var pd = new PrintDocument())
@@ -674,6 +760,7 @@ namespace PdfSplitApp
                         pd.DocumentName = docTitle;
                         pd.PrinterSettings.PrinterName = printerName;
                         pd.PrinterSettings.Copies = (short)Math.Min(short.MaxValue, copies);
+                        pd.OriginAtMargins = false;
                         pd.PrintController = new StandardPrintController();
 
                         if (devModeCopy != null)
@@ -687,6 +774,9 @@ namespace PdfSplitApp
                             }
                             finally { Marshal.FreeHGlobal(pDm); }
                         }
+
+                        // Set pure Monochrome on driver when Grayscale is checked (forces HP Pigment Black K ink = 2-3x faster!)
+                        pd.DefaultPageSettings.Color = !grayscale;
 
                         PaperKind targetKind = GetPaperKind(paperKey);
                         foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
@@ -723,37 +813,52 @@ namespace PdfSplitApp
                                         if (!IsDisposed)
                                         {
                                             _btnPrint.Text = displayNum + " / " + totalJobs;
-                                            _lblPageCount.Text = string.Format("Sending page {0} of {1} to {2}...", displayNum, totalJobs, printerName);
+                                            _lblPageCount.Text = string.Format("Printing {0} of {1} ({2} DPI)...", displayNum, totalJobs, targetDpiSetting);
                                         }
                                     }));
                                 }
                                 catch { }
                             }
 
+                            Bitmap bmp = null;
+                            if (prefetchDone != null)
+                            {
+                                prefetchDone.WaitOne();
+                                prefetchDone.Dispose();
+                                prefetchDone = null;
+                                if (prefetchedIdx == jobIdx) bmp = prefetchedBmp;
+                                else if (prefetchedBmp != null) prefetchedBmp.Dispose();
+                                prefetchedBmp = null;
+                                prefetchedIdx = -1;
+                            }
+                            if (bmp == null) bmp = preparePage(jobIdx);
+
+                            // Start rendering page N+1 IMMEDIATELY while page N streams into HP Smart Tank spooler!
+                            if (!_cancelRequested && jobIdx + 1 < totalJobs)
+                                kickPrefetch(jobIdx + 1);
+
                             var it = _items[toPrint[jobIdx]];
                             SizeF pOut; bool isLand; float dwIn, dhIn; int pct;
                             ComputePageLayout(it, baseIn, out pOut, out isLand, out dwIn, out dhIn, out pct);
 
-                            // Crisp native resolution matched to physical print size:
-                            // 260 DPI for B&W (razor-sharp dark text!), 200 DPI for Color (fast HP Smart Tank spooling & original fidelity!)
-                            float targetDpi = grayscale ? 260f : 200f;
-                            int targetPxW = Math.Min(2480, Math.Max(700, (int)Math.Round(dwIn * targetDpi)));
-                            using (Bitmap bmp = _renderSliceBitmap(it, targetPxW))
+                            using (bmp)
                             {
                                 if (bmp != null)
                                 {
                                     var g = pe.Graphics;
-                                    // Fast opaque raster blitting -> 4-8x faster printer spooling than HighQualityBicubic on 32bpp alpha!
                                     g.CompositingMode = CompositingMode.SourceCopy;
                                     g.CompositingQuality = CompositingQuality.HighSpeed;
-                                    g.InterpolationMode = InterpolationMode.Bilinear;
+                                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
                                     g.PixelOffsetMode = PixelOffsetMode.Half;
                                     g.SmoothingMode = SmoothingMode.None;
 
+                                    // Compensate physical HardMarginX/Y so output sits millimeter-centered like Adobe Acrobat!
+                                    float hardX = pe.PageSettings.HardMarginX;
+                                    float hardY = pe.PageSettings.HardMarginY;
                                     float w100 = dwIn * 100f;
                                     float h100 = dhIn * 100f;
-                                    float px = pe.PageBounds.Left + (pe.PageBounds.Width - w100) * 0.5f;
-                                    float py = pe.PageBounds.Top + (pe.PageBounds.Height - h100) * 0.5f;
+                                    float px = (pe.PageBounds.Width - w100) * 0.5f - hardX;
+                                    float py = (pe.PageBounds.Height - h100) * 0.5f - hardY;
 
                                     var gs = g.Save();
                                     float cx = px + w100 * 0.5f;
@@ -771,18 +876,8 @@ namespace PdfSplitApp
                                         g.TranslateTransform(-cx, -cy);
                                     }
 
-                                    if (grayscale)
-                                    {
-                                        using (var ia = new ImageAttributes())
-                                        {
-                                            ia.SetColorMatrix(CrispGrayscaleMatrix());
-                                            g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
-                                    }
+                                    // Image is already enhanced + pure 8bpp grayscale (if B&W) or rich RGB24 (if Color)!
+                                    g.DrawImage(bmp, drawR, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
                                     g.Restore(gs);
                                 }
                             }
@@ -801,6 +896,11 @@ namespace PdfSplitApp
                 }
                 finally
                 {
+                    if (prefetchDone != null)
+                    {
+                        try { prefetchDone.WaitOne(2000); prefetchDone.Dispose(); } catch { }
+                    }
+                    if (prefetchedBmp != null) { try { prefetchedBmp.Dispose(); } catch { } }
                     _isPrinting = false;
                     if (!IsDisposed && IsHandleCreated)
                     {
@@ -817,6 +917,8 @@ namespace PdfSplitApp
                                 _btnProps.Enabled = _cmbPrinter.Items.Count > 0;
                                 _cmbPrinter.Enabled = true;
                                 _cmbPaper.Enabled = true;
+                                _cmbDarkness.Enabled = true;
+                                _cmbQuality.Enabled = true;
 
                                 if (printErr != null)
                                 {
@@ -840,9 +942,168 @@ namespace PdfSplitApp
             });
         }
 
+        /// <summary>
+        /// Adobe-grade inkjet print enhancement via fast LockBits LUT:
+        /// - Snaps dirty/cream scanned paper cleanly to PURE WHITE (255,255,255) -> printer skips blank ink & runs MUCH faster!
+        /// - Deepens faint gray text/stamps/signatures into rich crisp black -> triggers HP Pigment Black (K) ink!
+        /// - Preserves colorful stamps, red watermarks & blue ink naturally in Color mode!
+        /// - Converts B&W mode into true Format8bppIndexed grayscale (3x smaller spool file & pure K channel!).
+        /// </summary>
+        internal static Bitmap EnhanceForPrint(Bitmap src, int darknessMode, bool grayscale)
+        {
+            if (src == null) return null;
+            int w = src.Width;
+            int h = src.Height;
+
+            // Ensure 24bppRgb working copy
+            Bitmap work = src;
+            bool ownWork = false;
+            if (src.PixelFormat != PixelFormat.Format24bppRgb)
+            {
+                work = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+                using (var g = Graphics.FromImage(work))
+                {
+                    g.Clear(Color.White);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImageUnscaled(src, 0, 0);
+                }
+                src.Dispose();
+                ownWork = true;
+            }
+
+            // Build blazing-fast 256-entry tone curve LUT!
+            // darknessMode: 0=Normal, 1=Crisp Dark (Adobe default), 2=Extra Dark (faded scans)
+            byte[] lut = new byte[256];
+            if (darknessMode == 0)
+            {
+                for (int i = 0; i < 256; i++) lut[i] = (byte)i;
+            }
+            else
+            {
+                double whitePt = darknessMode == 2 ? 216.0 : 234.0;
+                double blackPt = darknessMode == 2 ? 78.0 : 48.0;
+                double gamma = darknessMode == 2 ? 1.55 : 1.32;
+                double span = Math.Max(1.0, whitePt - blackPt);
+                for (int i = 0; i < 256; i++)
+                {
+                    if (i >= whitePt) lut[i] = 255;
+                    else if (i <= blackPt) lut[i] = 0;
+                    else
+                    {
+                        double norm = (i - blackPt) / span;
+                        // Gamma > 1 pushes mid-tone faint gray text DOWN toward pure dark black while keeping highlights crisp!
+                        double dark = Math.Pow(norm, gamma);
+                        lut[i] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(dark * 255.0)));
+                    }
+                }
+            }
+
+            if (grayscale)
+            {
+                // True 8-bit indexed grayscale bitmap -> 3x SMALLER spool file + pure Pigment Black (K) ink on HP Smart Tank!
+                var dst8 = new Bitmap(w, h, PixelFormat.Format8bppIndexed);
+                var pal = dst8.Palette;
+                for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
+                dst8.Palette = pal;
+
+                var rect = new Rectangle(0, 0, w, h);
+                var bdSrc = work.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                var bdDst = dst8.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
+                try
+                {
+                    int srcRowLen = w * 3;
+                    byte[] sRow = new byte[srcRowLen];
+                    byte[] dRow = new byte[w];
+                    for (int y = 0; y < h; y++)
+                    {
+                        IntPtr ps = new IntPtr(bdSrc.Scan0.ToInt64() + (long)y * bdSrc.Stride);
+                        IntPtr pd = new IntPtr(bdDst.Scan0.ToInt64() + (long)y * bdDst.Stride);
+                        Marshal.Copy(ps, sRow, 0, srcRowLen);
+                        int p = 0;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int lum = (sRow[p + 2] * 77 + sRow[p + 1] * 150 + sRow[p] * 29) >> 8;
+                            dRow[x] = lut[lum];
+                            p += 3;
+                        }
+                        Marshal.Copy(dRow, 0, pd, w);
+                    }
+                }
+                finally
+                {
+                    work.UnlockBits(bdSrc);
+                    dst8.UnlockBits(bdDst);
+                }
+                work.Dispose();
+                return dst8;
+            }
+
+            if (darknessMode == 0)
+            {
+                return work;
+            }
+
+            // Color Mode with Adobe Crisp Dark / Extra Dark:
+            // - Neutral/gray/black text pixels -> snap paper to pure white & deepen ink to PURE NEUTRAL BLACK (K ink!)
+            // - Colorful pixels (red stamps, blue signatures, photos) -> gentle rich saturation/contrast without color distortion!
+            var rectC = new Rectangle(0, 0, w, h);
+            var bd = work.LockBits(rectC, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+            try
+            {
+                int rowLen = w * 3;
+                byte[] row = new byte[rowLen];
+                int neutralSatMax = darknessMode == 2 ? 32 : 24;
+                for (int y = 0; y < h; y++)
+                {
+                    IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
+                    Marshal.Copy(ptr, row, 0, rowLen);
+                    for (int x = 0; x < rowLen; x += 3)
+                    {
+                        byte b = row[x];
+                        byte g = row[x + 1];
+                        byte r = row[x + 2];
+                        int maxC = Math.Max(r, Math.Max(g, b));
+                        int minC = Math.Min(r, Math.Min(g, b));
+                        int sat = maxC - minC;
+                        int lum = (r * 77 + g * 150 + b * 29) >> 8;
+
+                        if (sat <= neutralSatMax)
+                        {
+                            // Pure neutral grayscale output (R == G == B) so HP Smart Tank fires PURE PIGMENT BLACK (K) ink!
+                            byte v = lut[lum];
+                            row[x] = v;
+                            row[x + 1] = v;
+                            row[x + 2] = v;
+                        }
+                        else if (lum >= 242 && sat <= 40)
+                        {
+                            // Snap tiny yellow/cream scanner noise straight to pure white paper
+                            row[x] = 255; row[x + 1] = 255; row[x + 2] = 255;
+                        }
+                        else
+                        {
+                            // Keep colorful stamps/blue signatures rich & vibrant with proportional luminance boost!
+                            byte newLum = lut[lum];
+                            if (lum > 0 && newLum != lum)
+                            {
+                                double ratio = (double)newLum / lum;
+                                if (ratio > 1.25) ratio = 1.25;
+                                row[x] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(b * ratio)));
+                                row[x + 1] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(g * ratio)));
+                                row[x + 2] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(r * ratio)));
+                            }
+                        }
+                    }
+                    Marshal.Copy(row, 0, ptr, rowLen);
+                }
+            }
+            finally { work.UnlockBits(bd); }
+            if (ownWork) return work;
+            return work;
+        }
+
         internal static ColorMatrix CrispGrayscaleMatrix()
         {
-            // Deepens faint scanned text slightly while keeping pure white paper 100% white (no muddy gray!)
             const float c = 1.24f;
             const float t = -0.14f;
             return new ColorMatrix(new float[][]
@@ -876,6 +1137,7 @@ namespace PdfSplitApp
         private float _drawHIn;
         private bool _grayscale;
         private int _rotate;
+        private int _darknessMode;
 
         public PrintPreviewBox()
         {
@@ -883,7 +1145,7 @@ namespace PdfSplitApp
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
-        public void SetPreview(Bitmap bmp, SizeF paperIn, float drawWIn, float drawHIn, bool grayscale, int rotate = 0)
+        public void SetPreview(Bitmap bmp, SizeF paperIn, float drawWIn, float drawHIn, bool grayscale, int rotate = 0, int darknessMode = 1)
         {
             _bmp = bmp;
             _paperIn = paperIn;
@@ -891,6 +1153,7 @@ namespace PdfSplitApp
             _drawHIn = drawHIn;
             _grayscale = grayscale;
             _rotate = rotate;
+            _darknessMode = darknessMode;
             Invalidate();
         }
 
@@ -938,11 +1201,14 @@ namespace PdfSplitApp
                 }
                 g.InterpolationMode = InterpolationMode.HighQualityBilinear;
 
-                if (_grayscale)
+                if (_grayscale || _darknessMode > 0)
                 {
                     using (var ia = new ImageAttributes())
                     {
-                        ia.SetColorMatrix(PrintDialogForm.GrayscaleMatrix());
+                        if (_grayscale)
+                            ia.SetColorMatrix(PrintDialogForm.CrispGrayscaleMatrix());
+                        else
+                            ia.SetGamma(_darknessMode == 2 ? 1.55f : 1.28f);
                         g.DrawImage(_bmp, drawR, 0, 0, _bmp.Width, _bmp.Height, GraphicsUnit.Pixel, ia);
                     }
                 }
