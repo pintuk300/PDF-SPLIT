@@ -634,13 +634,14 @@ namespace PdfSplitApp
     internal sealed class SplitHintToggleButton : Control
     {
         private readonly bool _isLandscape;
+        private readonly string _fullLabel;
+        private readonly string _compactLabel;
+        private bool _compact = false;
         private bool _active = false;
         private bool _hover = false;
         private bool _pressed = false;
-        private readonly Font _textFont = new Font("Segoe UI", 8.25f, FontStyle.Regular);
-        private readonly Font _textBoldFont = new Font("Segoe UI", 8.25f, FontStyle.Bold);
-        private readonly Font _badgeFont = new Font("Segoe UI", 7.0f, FontStyle.Bold);
-        private readonly string _label;
+        private readonly Font _textFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+        private readonly Font _textBoldFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
 
         public bool Active
         {
@@ -653,13 +654,25 @@ namespace PdfSplitApp
             }
         }
 
+        public bool Compact
+        {
+            get { return _compact; }
+            set
+            {
+                if (_compact == value) return;
+                _compact = value;
+                UpdateAutoSize();
+                Invalidate();
+            }
+        }
+
         public bool IsLandscape { get { return _isLandscape; } }
 
-        public SplitHintToggleButton(string label, bool isLandscape)
+        public SplitHintToggleButton(string fullLabel, string compactLabel, bool isLandscape)
         {
-            _label = label;
+            _fullLabel = fullLabel;
+            _compactLabel = compactLabel;
             _isLandscape = isLandscape;
-            Height = 24;
             Cursor = Cursors.Hand;
             TabStop = false;
             SetStyle(
@@ -669,26 +682,29 @@ namespace PdfSplitApp
                 ControlStyles.SupportsTransparentBackColor,
                 true);
             BackColor = Color.Transparent;
-            UpdateAutoWidth();
+            UpdateAutoSize();
         }
 
-        private void UpdateAutoWidth()
+        private string CurrentLabel { get { return _compact ? _compactLabel : _fullLabel; } }
+
+        public void UpdateAutoSize()
         {
-            int textW = 72;
-            int badgeW = 24;
+            string lbl = CurrentLabel;
+            int textW = _compact ? 30 : 72;
             try
             {
                 using (var bmp = new Bitmap(2, 2))
                 using (var g = Graphics.FromImage(bmp))
                 {
-                    textW = (int)Math.Ceiling(g.MeasureString(_label, _textBoldFont).Width);
-                    badgeW = (int)Math.Ceiling(g.MeasureString("OFF", _badgeFont).Width) + 8;
+                    textW = (int)Math.Ceiling(g.MeasureString(lbl, _textBoldFont).Width);
                 }
             }
             catch { }
             int iconW = _isLandscape ? 13 : 10;
-            Width = 8 + iconW + 6 + textW + 6 + badgeW + 6;
-            Height = 24;
+            int padX = _compact ? 7 : 9;
+            int gap = _compact ? 4 : 5;
+            Width = padX + iconW + gap + textW + padX;
+            Height = 32;
         }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
@@ -711,50 +727,50 @@ namespace PdfSplitApp
             Color bg;
             Color border;
             Color fg;
-            Color badgeBg;
-            Color badgeFg;
             if (!Enabled)
             {
                 bg = Color.FromArgb(241, 245, 249);
                 border = Color.FromArgb(226, 232, 240);
                 fg = Color.FromArgb(148, 163, 184);
-                badgeBg = Color.FromArgb(226, 232, 240);
-                badgeFg = Color.FromArgb(148, 163, 184);
             }
             else if (_active)
             {
                 bg = (_pressed || _hover) ? activeHoverBg : activeBg;
                 border = accent;
                 fg = accentText;
-                badgeBg = accent;
-                badgeFg = Color.White;
             }
             else
             {
-                bg = _pressed ? Color.FromArgb(226, 232, 240) : (_hover ? Color.FromArgb(241, 245, 249) : Color.White);
+                bg = _pressed ? Color.FromArgb(226, 232, 240) : (_hover ? Color.FromArgb(241, 245, 249) : Color.FromArgb(248, 250, 252));
                 border = _hover ? accent : Color.FromArgb(203, 213, 225);
                 fg = Color.FromArgb(51, 65, 85);
-                badgeBg = Color.FromArgb(226, 232, 240);
-                badgeFg = Color.FromArgb(100, 116, 139);
             }
 
-            var rect = new RectangleF(0.75f, 0.75f, Width - 1.5f, Height - 1.5f);
-            using (var path = CreatePillPath(rect, 5f))
+            // Segmented half-pill: left half rounds left corners only; right half rounds right corners only
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.0f, Height - 1.0f);
+            bool roundLeft = !_isLandscape;
+            bool roundRight = _isLandscape;
+            using (var path = CreateSegmentPath(rect, 5f, roundLeft, roundRight))
             using (var br = new SolidBrush(bg))
-            using (var pen = new Pen(border, _active ? 1.4f : 1.0f))
+            using (var pen = new Pen(border, _active ? 1.5f : 1.0f))
             {
                 g.FillPath(br, path);
                 g.DrawPath(pen, path);
             }
 
-            // Crisp miniature A4 Portrait / Landscape sheet icon with dashed horizontal split guide
+            string lbl = CurrentLabel;
             float iconW = _isLandscape ? 13f : 9.5f;
             float iconH = _isLandscape ? 9.5f : 13f;
-            float ix = 8f;
+            float gap = _compact ? 4f : 5f;
+            var useFont = _active ? _textBoldFont : _textFont;
+            var tsz = g.MeasureString(lbl, useFont);
+            float contentW = iconW + gap + tsz.Width;
+            float ix = (Width - contentW) * 0.5f;
             float iy = (Height - iconH) * 0.5f;
+
             Color iconBorder = !Enabled ? Color.FromArgb(148, 163, 184) : (_active ? accent : Color.FromArgb(100, 116, 139));
             using (var sheetBg = new SolidBrush(Color.White))
-            using (var sheetPen = new Pen(iconBorder, 1.1f))
+            using (var sheetPen = new Pen(iconBorder, 1.15f))
             using (var dashPen = new Pen(iconBorder, 1.0f) { DashStyle = DashStyle.Dash })
             {
                 g.FillRectangle(sheetBg, ix, iy, iconW, iconH);
@@ -763,37 +779,34 @@ namespace PdfSplitApp
                 g.DrawLine(dashPen, ix + 1.2f, midY, ix + iconW - 1.2f, midY);
             }
 
-            float tx = ix + iconW + 5.5f;
-            var useFont = _active ? _textBoldFont : _textFont;
-            var tsz = g.MeasureString(_label, useFont);
             using (var tbr = new SolidBrush(fg))
-                g.DrawString(_label, useFont, tbr, tx, (Height - tsz.Height) * 0.5f);
-
-            string badgeText = _active ? "ON" : "OFF";
-            var bsz = g.MeasureString("OFF", _badgeFont);
-            float bw = bsz.Width + 6f;
-            float bh = 14f;
-            float bx = Width - bw - 5f;
-            float by = (Height - bh) * 0.5f;
-            var brect = new RectangleF(bx, by, bw, bh);
-            using (var bp = CreatePillPath(brect, 3.5f))
-            using (var bbr = new SolidBrush(badgeBg))
-            using (var bfg = new SolidBrush(badgeFg))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                g.FillPath(bbr, bp);
-                g.DrawString(badgeText, _badgeFont, bfg, brect, sf);
-            }
+                g.DrawString(lbl, useFont, tbr, ix + iconW + gap, (Height - tsz.Height) * 0.5f);
         }
 
-        private static GraphicsPath CreatePillPath(RectangleF r, float radius)
+        private static GraphicsPath CreateSegmentPath(RectangleF r, float radius, bool roundLeft, bool roundRight)
         {
             float d = radius * 2f;
             var path = new GraphicsPath();
-            path.AddArc(r.X, r.Y, d, d, 180, 90);
-            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            if (roundLeft)
+                path.AddArc(r.X, r.Y, d, d, 180, 90);
+            else
+                path.AddLine(r.X, r.Y, r.X, r.Y);
+
+            if (roundRight)
+            {
+                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            }
+            else
+            {
+                path.AddLine(r.Right, r.Y, r.Right, r.Bottom);
+            }
+
+            if (roundLeft)
+                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            else
+                path.AddLine(r.X, r.Bottom, r.X, r.Bottom);
+
             path.CloseFigure();
             return path;
         }
@@ -804,7 +817,6 @@ namespace PdfSplitApp
             {
                 _textFont.Dispose();
                 _textBoldFont.Dispose();
-                _badgeFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -888,11 +900,14 @@ namespace PdfSplitApp
         private bool _gridMode = false;
         private CropInsets _globalCropTemplate = new CropInsets();
 
-        // A4 Split Hints toolbar & toggle state (visual horizontal guides only — never modifies PDF)
-        private readonly Panel _splitHintsBar;
+        // A4 Split Hints segmented toggle inside topBar (mutually exclusive visual horizontal guides)
+        private readonly Panel _topBarRef;
+        private readonly FlowLayoutPanel _topLeftRef;
+        private readonly Panel _outTopPanelRef;
+        private readonly FlowLayoutPanel _topRightRef;
+        private readonly Panel _topHintsPanel;
         private readonly SplitHintToggleButton _btnHintA4Portrait;
         private readonly SplitHintToggleButton _btnHintA4Landscape;
-        private readonly Label _lblSplitHintInfo;
         private bool _showA4PortraitHints = false;
         private bool _showA4LandscapeHints = false;
 
@@ -1253,10 +1268,36 @@ namespace PdfSplitApp
             topRight.Controls.Add(_btnCropReset);
             topRight.Controls.Add(_btnClearPage);
 
+            // Standard segmented A4 Split Hints pair (Portrait | Landscape) placed right next to Output box in topBar
+            _topBarRef = topBar;
+            _topLeftRef = topLeft;
+            _outTopPanelRef = outTopPanel;
+            _topRightRef = topRight;
+
+            _topHintsPanel = new Panel
+            {
+                Dock = DockStyle.Left,
+                BackColor = Color.Transparent,
+                Padding = new Padding(6, 1, 4, 0)
+            };
+            _btnHintA4Portrait = new SplitHintToggleButton("A4 Portrait", "A4-P", false);
+            _btnHintA4Portrait.Click += (s, e) => ToggleA4PortraitHints();
+            _toolTip.SetToolTip(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Click to turn ON/OFF");
+
+            _btnHintA4Landscape = new SplitHintToggleButton("A4 Landscape", "A4-L", true);
+            _btnHintA4Landscape.Click += (s, e) => ToggleA4LandscapeHints();
+            _toolTip.SetToolTip(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Click to turn ON/OFF");
+
+            _topHintsPanel.Controls.Add(_btnHintA4Portrait);
+            _topHintsPanel.Controls.Add(_btnHintA4Landscape);
+            LayoutTopHintsPair(false);
+
             topBar.Controls.Add(topSpacerFill);
             topBar.Controls.Add(topRight);
+            topBar.Controls.Add(_topHintsPanel);
             topBar.Controls.Add(outTopPanel);
             topBar.Controls.Add(topLeft);
+            topBar.Resize += (s, e) => UpdateTopSplitHintsLayout();
 
             // --- ADOBE-STYLE SLIM ANNOTATION TOOLBAR (Pen, Highlighter, Eraser, Text, Tick, Cross) ---
             _annotBar = new Panel
@@ -1391,63 +1432,6 @@ namespace PdfSplitApp
             _annotBar.Controls.Add(annotRightWrap);
             _annotBar.Controls.Add(annotSep);
             _annotBar.Controls.Add(annotToolsFlow);
-
-            // --- SLIM A4 SPLIT HINTS BAR (Portrait & Landscape horizontal auto-guides, accurate ISO 216 A4 ratio) ---
-            _splitHintsBar = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = 32,
-                BackColor = Color.FromArgb(248, 250, 252),
-                Padding = new Padding(10, 4, 10, 4)
-            };
-            _splitHintsBar.Paint += (s, e) =>
-            {
-                using (var pen = new Pen(Color.FromArgb(226, 232, 240)))
-                    e.Graphics.DrawLine(pen, 0, _splitHintsBar.Height - 1, _splitHintsBar.Width, _splitHintsBar.Height - 1);
-            };
-            var splitHintsFlow = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                WrapContents = false,
-                FlowDirection = FlowDirection.LeftToRight,
-                Padding = Padding.Empty,
-                Margin = Padding.Empty
-            };
-            var lblSplitHintsTitle = new Label
-            {
-                Text = "Split Hints:",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(51, 65, 85),
-                Margin = new Padding(0, 4, 8, 0)
-            };
-            _btnHintA4Portrait = new SplitHintToggleButton("A4 Portrait", false)
-            {
-                Margin = new Padding(0, 0, 6, 0)
-            };
-            _btnHintA4Portrait.Click += (s, e) => ToggleA4PortraitHints();
-            _toolTip.SetToolTip(_btnHintA4Portrait, "Show / hide accurate A4 Portrait (210 × 297 mm) horizontal split guide lines — visual guide only");
-
-            _btnHintA4Landscape = new SplitHintToggleButton("A4 Landscape", true)
-            {
-                Margin = new Padding(0, 0, 10, 0)
-            };
-            _btnHintA4Landscape.Click += (s, e) => ToggleA4LandscapeHints();
-            _toolTip.SetToolTip(_btnHintA4Landscape, "Show / hide accurate A4 Landscape (297 × 210 mm) horizontal split guide lines — visual guide only");
-
-            _lblSplitHintInfo = new Label
-            {
-                Text = "Off — Toggle A4 Portrait or Landscape for accurate horizontal split guides",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.0f, FontStyle.Regular),
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Margin = new Padding(2, 5, 0, 0)
-            };
-            splitHintsFlow.Controls.Add(lblSplitHintsTitle);
-            splitHintsFlow.Controls.Add(_btnHintA4Portrait);
-            splitHintsFlow.Controls.Add(_btnHintA4Landscape);
-            splitHintsFlow.Controls.Add(_lblSplitHintInfo);
-            _splitHintsBar.Controls.Add(splitHintsFlow);
 
             // --- BOTTOM HINT STRIP ---
             _lblHint = new Label
@@ -1654,7 +1638,6 @@ namespace PdfSplitApp
             Controls.Add(actionBar);
             Controls.Add(_lblHint);
             Controls.Add(_compressBar);
-            Controls.Add(_splitHintsBar);
             Controls.Add(_annotBar);
             Controls.Add(topBar);
 
@@ -5284,7 +5267,7 @@ namespace PdfSplitApp
             _gridCanvas.Visible = _gridMode;
             _gridVScroll.Visible = _gridMode && _gridCanvas.ContentHeight > Math.Max(1, _gridCanvas.ClientSize.Height);
             _annotBar.Visible = !_gridMode;
-            _splitHintsBar.Visible = !_gridMode;
+            UpdateTopSplitHintsLayout();
             if (_gridMode) _canvas.CommitActiveTextEdit();
 
             _btnZoomOut.Visible = !_gridMode;
@@ -6476,78 +6459,92 @@ namespace PdfSplitApp
                 _lblHint.Text = "Left Click: Add Red Line   •   Drag Line: Adjust   •   Right Click Line: Delete   •   C: Crop Borders   •   Ctrl+Wheel: Zoom";
             }
             _canvas.SetCropMode(_cropMode, _chkCropAll.Checked);
+            UpdateTopSplitHintsLayout();
+        }
+
+        private void LayoutTopHintsPair(bool compact)
+        {
+            _btnHintA4Portrait.Compact = compact;
+            _btnHintA4Landscape.Compact = compact;
+            int left = 6;
+            int top = 1;
+            _btnHintA4Portrait.Location = new Point(left, top);
+            _btnHintA4Landscape.Location = new Point(left + _btnHintA4Portrait.Width - 1, top);
+            _topHintsPanel.Width = left + _btnHintA4Portrait.Width + _btnHintA4Landscape.Width - 1 + 4;
+            if (_btnHintA4Portrait.Active) _btnHintA4Portrait.BringToFront();
+            else if (_btnHintA4Landscape.Active) _btnHintA4Landscape.BringToFront();
+        }
+
+        private void UpdateTopSplitHintsLayout()
+        {
+            if (_topHintsPanel == null || _topBarRef == null) return;
+            if (_gridMode)
+            {
+                _topHintsPanel.Visible = false;
+                return;
+            }
+            int avail = _topBarRef.ClientSize.Width - _topBarRef.Padding.Horizontal
+                - _topLeftRef.Width - _outTopPanelRef.Width - _topRightRef.Width;
+            bool show = avail >= 118;
+            _topHintsPanel.Visible = show;
+            if (show)
+            {
+                LayoutTopHintsPair(avail < 224);
+            }
         }
 
         private void ToggleA4PortraitHints()
         {
             if (_processing) return;
             _showA4PortraitHints = !_showA4PortraitHints;
-            _btnHintA4Portrait.Active = _showA4PortraitHints;
-            _canvas.SetSplitHints(_showA4PortraitHints, _showA4LandscapeHints);
-            UpdateSplitHintsInfo();
+            if (_showA4PortraitHints) _showA4LandscapeHints = false;
+            SyncSplitHintButtons();
         }
 
         private void ToggleA4LandscapeHints()
         {
             if (_processing) return;
             _showA4LandscapeHints = !_showA4LandscapeHints;
+            if (_showA4LandscapeHints) _showA4PortraitHints = false;
+            SyncSplitHintButtons();
+        }
+
+        private void SyncSplitHintButtons()
+        {
+            _btnHintA4Portrait.Active = _showA4PortraitHints;
             _btnHintA4Landscape.Active = _showA4LandscapeHints;
+            if (_btnHintA4Portrait.Active) _btnHintA4Portrait.BringToFront();
+            else if (_btnHintA4Landscape.Active) _btnHintA4Landscape.BringToFront();
             _canvas.SetSplitHints(_showA4PortraitHints, _showA4LandscapeHints);
             UpdateSplitHintsInfo();
         }
 
         private void UpdateSplitHintsInfo()
         {
-            if (_lblSplitHintInfo == null) return;
+            if (_btnHintA4Portrait == null || _btnHintA4Landscape == null) return;
             if (!HasAnyPages)
             {
-                _lblSplitHintInfo.ForeColor = Color.FromArgb(148, 163, 184);
-                _lblSplitHintInfo.Text = "Load a PDF to show A4 Portrait / Landscape horizontal split guides";
-                return;
-            }
-            if (!_showA4PortraitHints && !_showA4LandscapeHints)
-            {
-                _lblSplitHintInfo.ForeColor = Color.FromArgb(100, 116, 139);
-                _lblSplitHintInfo.Text = "Off — Toggle A4 Portrait or Landscape for accurate horizontal split guides";
+                _toolTip.SetToolTip(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Load a PDF to enable");
+                _toolTip.SetToolTip(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Load a PDF to enable");
                 return;
             }
 
             var pInfo = _loadedPages[_currentPage].Info;
             var curSt = GetOrCreateState(_currentPage);
-            double pdfW = pInfo.VisualWidthPts;
-            double pdfH = pInfo.VisualHeightPts;
             int pCount = 0, lCount = 0;
             double pStepMm = 0, lStepMm = 0;
             bool pIsExactA4 = false, lIsExactA4 = false;
-            PdfSplitCanvas.SummarizeA4Hints(pdfW, pdfH, curSt, out pCount, out pStepMm, out pIsExactA4, out lCount, out lStepMm, out lIsExactA4);
+            PdfSplitCanvas.SummarizeA4Hints(pInfo.VisualWidthPts, pInfo.VisualHeightPts, curSt, out pCount, out pStepMm, out pIsExactA4, out lCount, out lStepMm, out lIsExactA4);
 
-            var parts = new List<string>();
-            bool bothOn = _showA4PortraitHints && _showA4LandscapeHints;
-            if (_showA4PortraitHints)
-            {
-                string pName = bothOn ? "P" : "Portrait";
-                string pLines = pCount == 0
-                    ? "fits 1×"
-                    : (pCount + (pCount == 1 ? " line" : " lines"));
-                string pTag = (bothOn || pIsExactA4) ? "" : " A4 ratio";
-                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}: {1:0.0} mm{2} ({3})", pName, pStepMm, pTag, pLines));
-            }
-            if (_showA4LandscapeHints)
-            {
-                string lName = bothOn ? "L" : "Landscape";
-                string lLines = lCount == 0
-                    ? "fits 1×"
-                    : (lCount + (lCount == 1 ? " line" : " lines"));
-                string lTag = (bothOn || lIsExactA4) ? "" : " A4 ratio";
-                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}: {1:0.0} mm{2} ({3})", lName, lStepMm, lTag, lLines));
-            }
+            string pLines = pCount == 0 ? "fits 1×" : (pCount + (pCount == 1 ? " line" : " lines"));
+            string lLines = lCount == 0 ? "fits 1×" : (lCount + (lCount == 1 ? " line" : " lines"));
+            string pState = _showA4PortraitHints ? "ON" : "OFF";
+            string lState = _showA4LandscapeHints ? "ON" : "OFF";
 
-            _lblSplitHintInfo.ForeColor = (_showA4PortraitHints && !_showA4LandscapeHints)
-                ? Color.FromArgb(29, 78, 216)
-                : ((_showA4LandscapeHints && !_showA4PortraitHints)
-                    ? Color.FromArgb(15, 118, 110)
-                    : Color.FromArgb(51, 65, 85));
-            _lblSplitHintInfo.Text = string.Join("  |  ", parts.ToArray());
+            _toolTip.SetToolTip(_btnHintA4Portrait,
+                string.Format(CultureInfo.InvariantCulture, "A4 Portrait Split Hint: {0}  •  {1:0.0} mm ({2}) — Click to toggle", pState, pStepMm, pLines));
+            _toolTip.SetToolTip(_btnHintA4Landscape,
+                string.Format(CultureInfo.InvariantCulture, "A4 Landscape Split Hint: {0}  •  {1:0.0} mm ({2}) — Click to toggle", lState, lStepMm, lLines));
         }
 
         private void ResetCropAction()
