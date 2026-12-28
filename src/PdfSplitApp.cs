@@ -910,6 +910,8 @@ namespace PdfSplitApp
         private readonly SplitHintToggleButton _btnHintA4Landscape;
         private bool _showA4PortraitHints = false;
         private bool _showA4LandscapeHints = false;
+        private string _lastHintTipP = null;
+        private string _lastHintTipL = null;
 
         // Adobe-style Annotation Toolbar & state
         private readonly Panel _annotBar;
@@ -5155,7 +5157,25 @@ namespace PdfSplitApp
             if (_processing || _currentPage < 0) return;
             var st = GetOrCreateState(_currentPage);
             if (index < 0 || index >= st.Cuts.Count) return;
-            if (Math.Abs(newYPts - oldYPts) < 0.2) return;
+            if (Math.Abs(newYPts - oldYPts) < 0.2)
+            {
+                st.Cuts[index] = oldYPts;
+                _canvas.UpdateState(st);
+                return;
+            }
+            double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
+            newYPts = Math.Max(1.0, Math.Min(vh - 1.0, newYPts));
+            for (int j = 0; j < st.Cuts.Count; j++)
+            {
+                if (j == index) continue;
+                if (Math.Abs(newYPts - st.Cuts[j]) < 1.0)
+                {
+                    st.Cuts[index] = oldYPts;
+                    _canvas.UpdateState(st);
+                    SetStatus("Split lines must be at least 1 pt apart", Color.FromArgb(185, 28, 28));
+                    return;
+                }
+            }
 
             var before = st.Clone();
             before.Cuts[index] = oldYPts;
@@ -6456,7 +6476,7 @@ namespace PdfSplitApp
                 _btnCropToggle.ForeColor = Color.FromArgb(29, 78, 216);
                 _btnCropToggle.Text = "Crop";
                 _btnCropToggle.Width = 60;
-                _lblHint.Text = "Left Click: Add Red Line   •   Drag Line: Adjust   •   Right Click Line: Delete   •   C: Crop Borders   •   Ctrl+Wheel: Zoom";
+                UpdateToolHint();
             }
             _canvas.SetCropMode(_cropMode, _chkCropAll.Checked);
             UpdateTopSplitHintsLayout();
@@ -6519,13 +6539,20 @@ namespace PdfSplitApp
             UpdateSplitHintsInfo();
         }
 
+        private void SetHintTipIfChanged(Control ctrl, string tip, ref string cache)
+        {
+            if (cache == tip) return;
+            cache = tip;
+            _toolTip.SetToolTip(ctrl, tip);
+        }
+
         private void UpdateSplitHintsInfo()
         {
             if (_btnHintA4Portrait == null || _btnHintA4Landscape == null) return;
             if (!HasAnyPages)
             {
-                _toolTip.SetToolTip(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Load a PDF to enable");
-                _toolTip.SetToolTip(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Load a PDF to enable");
+                SetHintTipIfChanged(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Load a PDF to enable", ref _lastHintTipP);
+                SetHintTipIfChanged(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Load a PDF to enable", ref _lastHintTipL);
                 return;
             }
 
@@ -6540,11 +6567,15 @@ namespace PdfSplitApp
             string lLines = lCount == 0 ? "fits 1×" : (lCount + (lCount == 1 ? " line" : " lines"));
             string pState = _showA4PortraitHints ? "ON" : "OFF";
             string lState = _showA4LandscapeHints ? "ON" : "OFF";
+            string pRatio = pIsExactA4 ? "" : " • A4 210:297 ratio";
+            string lRatio = lIsExactA4 ? "" : " • A4 297:210 ratio";
 
-            _toolTip.SetToolTip(_btnHintA4Portrait,
-                string.Format(CultureInfo.InvariantCulture, "A4 Portrait Split Hint: {0}  •  {1:0.0} mm ({2}) — Click to toggle", pState, pStepMm, pLines));
-            _toolTip.SetToolTip(_btnHintA4Landscape,
-                string.Format(CultureInfo.InvariantCulture, "A4 Landscape Split Hint: {0}  •  {1:0.0} mm ({2}) — Click to toggle", lState, lStepMm, lLines));
+            SetHintTipIfChanged(_btnHintA4Portrait,
+                string.Format(CultureInfo.InvariantCulture, "A4 Portrait Split Hint: {0}  •  {1:0.0} mm ({2}){3} — Click to toggle", pState, pStepMm, pLines, pRatio),
+                ref _lastHintTipP);
+            SetHintTipIfChanged(_btnHintA4Landscape,
+                string.Format(CultureInfo.InvariantCulture, "A4 Landscape Split Hint: {0}  •  {1:0.0} mm ({2}){3} — Click to toggle", lState, lStepMm, lLines, lRatio),
+                ref _lastHintTipL);
         }
 
         private void ResetCropAction()
@@ -8529,7 +8560,7 @@ namespace PdfSplitApp
                 if (OnAnnotationCommit != null) OnAnnotationCommit(before);
                 Invalidate();
             }
-            else if (_selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
+            else if (_state.Annotations != null && _selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
             {
                 var before = _state.Clone();
                 var wo = _state.Annotations.Whiteouts[_selWhiteoutIdx];
@@ -8547,7 +8578,7 @@ namespace PdfSplitApp
                 if (OnAnnotationCommit != null) OnAnnotationCommit(before);
                 Invalidate();
             }
-            else if (_selSymIdx >= 0 && _selSymIdx < _state.Annotations.Symbols.Count)
+            else if (_state.Annotations != null && _selSymIdx >= 0 && _selSymIdx < _state.Annotations.Symbols.Count)
             {
                 var before = _state.Clone();
                 var sy = _state.Annotations.Symbols[_selSymIdx];
@@ -8921,8 +8952,7 @@ namespace PdfSplitApp
         public void DeleteSelectedAnnotation()
         {
             CommitActiveTextEdit();
-            if (_state.Annotations == null) return;
-            if (_selTextIdx >= 0 && _selTextIdx < _state.Annotations.Texts.Count)
+            if (_state.Annotations != null && _selTextIdx >= 0 && _selTextIdx < _state.Annotations.Texts.Count)
             {
                 var before = _state.Clone();
                 _state.Annotations.Texts.RemoveAt(_selTextIdx);
@@ -8931,7 +8961,7 @@ namespace PdfSplitApp
                 if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
                 Invalidate();
             }
-            else if (_selSymIdx >= 0 && _selSymIdx < _state.Annotations.Symbols.Count)
+            else if (_state.Annotations != null && _selSymIdx >= 0 && _selSymIdx < _state.Annotations.Symbols.Count)
             {
                 var before = _state.Clone();
                 _state.Annotations.Symbols.RemoveAt(_selSymIdx);
@@ -8940,7 +8970,7 @@ namespace PdfSplitApp
                 if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
                 Invalidate();
             }
-            else if (_selStrokeIdx >= 0 && _selStrokeIdx < _state.Annotations.Strokes.Count)
+            else if (_state.Annotations != null && _selStrokeIdx >= 0 && _selStrokeIdx < _state.Annotations.Strokes.Count)
             {
                 var before = _state.Clone();
                 _state.Annotations.Strokes.RemoveAt(_selStrokeIdx);
@@ -8949,7 +8979,7 @@ namespace PdfSplitApp
                 if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
                 Invalidate();
             }
-            else if (_selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
+            else if (_state.Annotations != null && _selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
             {
                 var before = _state.Clone();
                 _state.Annotations.Whiteouts.RemoveAt(_selWhiteoutIdx);
@@ -8958,7 +8988,7 @@ namespace PdfSplitApp
                 if (OnWhiteoutSelected != null) OnWhiteoutSelected(null);
                 Invalidate();
             }
-            else if (_selImageIdx >= 0 && _selImageIdx < _state.Annotations.Images.Count)
+            else if (_state.Annotations != null && _selImageIdx >= 0 && _selImageIdx < _state.Annotations.Images.Count)
             {
                 var before = _state.Clone();
                 _state.Annotations.Images[_selImageIdx].InvalidateCache();
@@ -9402,9 +9432,19 @@ namespace PdfSplitApp
         {
             portraitCount = 0;
             landscapeCount = 0;
-            CropInsets baseCrop = (state != null && state.SliceCrops != null && state.SliceCrops.Count > 0)
-                ? state.SliceCrops[0]
-                : new CropInsets();
+            CropInsets baseCrop = new CropInsets();
+            if (state != null && state.SliceCrops != null && state.SliceCrops.Count > 0)
+            {
+                int refIdx = 0;
+                if (state.SliceDeleted != null)
+                {
+                    for (int i = 0; i < state.SliceCrops.Count; i++)
+                    {
+                        if (i >= state.SliceDeleted.Count || !state.SliceDeleted[i]) { refIdx = i; break; }
+                    }
+                }
+                baseCrop = state.SliceCrops[refIdx];
+            }
             double baseEffW = GetEffectiveSliceWidthPts(pdfW, baseCrop);
             portraitStepMm = baseEffW * A4_PORTRAIT_RATIO * PT_TO_MM;
             landscapeStepMm = baseEffW * A4_LANDSCAPE_RATIO * PT_TO_MM;
@@ -10640,9 +10680,18 @@ namespace PdfSplitApp
                 if (rHitWo >= 0) { SetSingleSelection(-1, -1, -1, rHitWo, -1); DeleteSelectedAnnotation(); return; }
                 if (hit >= 0 && OnDeleteLine != null)
                 {
+                    if (_selCutIdx == hit)
+                    {
+                        _selCutIdx = -1;
+                        _selCutDelRect = RectangleF.Empty;
+                    }
+                    else if (_selCutIdx > hit)
+                    {
+                        _selCutIdx--;
+                    }
                     OnDeleteLine(hit);
                     _hoverIndex = -1;
-                    Cursor = Cursors.Cross;
+                    Cursor = Cursors.Default;
                 }
                 return;
             }
