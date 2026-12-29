@@ -315,7 +315,8 @@ namespace PdfSplitApp
                                     int nc = ReadU16BE(input, hbData + 8);
                                     int bpc = input[hbData + 10];
                                     int unkC = input[hbData + 12];
-                                    if ((nc != 1 && nc != 3) || bpc != 7 || unkC != 0) return false;
+                                    // ISO/IEC 15444-1: UnkC=1 is valid and standard in PDF-embedded JP2 streams (color space comes from colr / PDF /ColorSpace).
+                                    if ((nc != 1 && nc != 3) || bpc != 7 || (unkC != 0 && unkC != 1)) return false;
                                     hasIhdr = true;
                                 }
                                 else if (s0 == 'p' && s1 == 'c' && s2 == 'l' && s3 == 'r') return false;

@@ -273,6 +273,8 @@ namespace PdfSplitApp
         public byte[] PreviewBytes; // non-null only when JPX preview transcode exists AND doc has a tall (>1800pt) page
         public PdfDocument WinrtDoc;
         public InMemoryRandomAccessStream BackingStream;
+        public PdfDocument ThumbWinrtDoc; // optional <=360px fast Grid View thumbnail doc (original RawBytes & WinrtDoc untouched!)
+        public InMemoryRandomAccessStream ThumbBackingStream;
         public bool IsJpeg;
         public int PixelWidth;
         public int PixelHeight;
@@ -290,6 +292,12 @@ namespace PdfSplitApp
             {
                 try { BackingStream.Dispose(); } catch { }
                 BackingStream = null;
+            }
+            ThumbWinrtDoc = null;
+            if (ThumbBackingStream != null)
+            {
+                try { ThumbBackingStream.Dispose(); } catch { }
+                ThumbBackingStream = null;
             }
             if (ThumbBmp != null)
             {
@@ -1312,7 +1320,7 @@ namespace PdfSplitApp
         private readonly object _thumbLock = new object();
         private readonly Dictionary<string, Bitmap> _thumbCache = new Dictionary<string, Bitmap>();
         private readonly LinkedList<string> _thumbLru = new LinkedList<string>();
-        private const int MAX_THUMB_CACHE = 180;
+        private const int MAX_THUMB_CACHE = 320;
         private readonly HashSet<string> _thumbInFlight = new HashSet<string>();
         private readonly HashSet<string> _thumbFailed = new HashSet<string>();
         private List<GridCardModel> _gridCardsSnap = new List<GridCardModel>();
@@ -1717,8 +1725,9 @@ namespace PdfSplitApp
             {
                 Height = 26,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 4, 0),
-                Padding = Padding.Empty
+                Margin = new Padding(0, 2, 6, 0),
+                Padding = Padding.Empty,
+                Visible = false
             };
             _btnHintA4Portrait = new SplitHintToggleButton("A4 Portrait", "A4-P", false);
             _btnHintA4Portrait.Click += (s, e) => ToggleA4PortraitHints();
@@ -1737,10 +1746,9 @@ namespace PdfSplitApp
                 Width = 1,
                 Height = 18,
                 BackColor = Color.FromArgb(226, 232, 240),
-                Margin = new Padding(4, 4, 8, 0)
+                Margin = new Padding(2, 6, 8, 0),
+                Visible = false
             };
-            annotRightWrap.Controls.Add(_annotHintsPanel);
-            annotRightWrap.Controls.Add(_annotHintsSep);
             _annotBar.Resize += (s, e) => UpdateSplitHintsLayout();
             Action<Control> openLockMenu = target =>
             {
@@ -2046,6 +2054,8 @@ namespace PdfSplitApp
                 _fOptBold90.Dispose();
                 _fOptTag68.Dispose();
                 if (_clipImage != null) { _clipImage.InvalidateCache(); if (_clipImage.RawBitmap != null) try { _clipImage.RawBitmap.Dispose(); } catch { } _clipImage = null; }
+                if (_annotHintsPanel != null && _annotHintsPanel.Parent == null) _annotHintsPanel.Dispose();
+                if (_annotHintsSep != null && _annotHintsSep.Parent == null) _annotHintsSep.Dispose();
                 _toolTip.Dispose();
                 DisposeDocAndCache();
             };
@@ -2149,6 +2159,13 @@ namespace PdfSplitApp
             _rotDegBox = null;
             _btnRotReset = null;
             _annotOptions.SuspendLayout();
+            // Detach reusable A4 Split Hint controls BEFORE disposing transient option items
+            if (_annotHintsPanel != null && _annotHintsPanel.Parent == _annotOptions)
+                _annotOptions.Controls.Remove(_annotHintsPanel);
+            if (_annotHintsSep != null && _annotHintsSep.Parent == _annotOptions)
+                _annotOptions.Controls.Remove(_annotHintsSep);
+            if (_annotHintsPanel != null) _annotHintsPanel.Visible = false;
+            if (_annotHintsSep != null) _annotHintsSep.Visible = false;
             while (_annotOptions.Controls.Count > 0)
             {
                 var ctrl = _annotOptions.Controls[0];
@@ -3051,7 +3068,16 @@ namespace PdfSplitApp
                 _toolTip.SetToolTip(btnClrCuts, "Remove all horizontal split lines on the current page (Undo safe)");
                 _annotOptions.Controls.Add(btnClrCuts);
 
-                if (_annotOptions.ClientSize.Width >= 500)
+                if (_annotHintsSep != null && _annotHintsPanel != null)
+                {
+                    _annotHintsSep.Visible = true;
+                    _annotHintsPanel.Visible = true;
+                    LayoutHintsPair(_annotOptions.ClientSize.Width < 500);
+                    _annotOptions.Controls.Add(_annotHintsSep);
+                    _annotOptions.Controls.Add(_annotHintsPanel);
+                }
+
+                if (_annotOptions.ClientSize.Width >= 740)
                 {
                     var lblTip = new Label
                     {
@@ -4234,13 +4260,15 @@ namespace PdfSplitApp
             // because WinRT Windows.Data.Pdf decodes JPX ~25-100x slower under a process-global mutex.
             int transcodedJpx = 0;
             byte[] previewBytes = null;
+            byte[] thumbPreviewBytes = null;
             try
             {
-                previewBytes = PdfLosslessSplitter.BuildFastPreviewPdf(reader, out transcodedJpx, onOptimizeProgress);
+                previewBytes = PdfLosslessSplitter.BuildFastPreviewPdf(reader, out transcodedJpx, out thumbPreviewBytes, onOptimizeProgress);
             }
             catch
             {
                 previewBytes = null;
+                thumbPreviewBytes = null;
                 transcodedJpx = 0;
             }
 
@@ -4264,11 +4292,28 @@ namespace PdfSplitApp
                 {
                     // Defensive fallback to original unmodified PDF bytes if preview load ever fails
                     previewBytes = null;
+                    thumbPreviewBytes = null;
                     ras = BytesToRas(bytes);
                     try { wdoc = WinRtSync.Await(PdfDocument.LoadFromStreamAsync(ras)); }
                     catch { ras.Dispose(); throw; }
                 }
                 else throw;
+            }
+
+            InMemoryRandomAccessStream thumbRas = null;
+            PdfDocument thumbWdoc = null;
+            if (thumbPreviewBytes != null)
+            {
+                try
+                {
+                    thumbRas = BytesToRas(thumbPreviewBytes);
+                    thumbWdoc = WinRtSync.Await(PdfDocument.LoadFromStreamAsync(thumbRas));
+                }
+                catch
+                {
+                    if (thumbRas != null) { try { thumbRas.Dispose(); } catch { } thumbRas = null; }
+                    thumbWdoc = null;
+                }
             }
 
             return new SourceDocument
@@ -4282,7 +4327,9 @@ namespace PdfSplitApp
                 RawBytes = bytes,
                 PreviewBytes = (hasTallPage && previewBytes != null) ? previewBytes : null,
                 WinrtDoc = wdoc,
-                BackingStream = ras
+                BackingStream = ras,
+                ThumbWinrtDoc = thumbWdoc,
+                ThumbBackingStream = thumbRas
             };
         }
 
@@ -7350,7 +7397,8 @@ namespace PdfSplitApp
                 nH = maxOutHeight;
             }
             var dummy = new TileDef { TileIndex = 0, DocPageIndex = (uint)lp.LocalPageIndex, HeightPx = nH };
-            Bitmap full = RenderTileFromDoc(sd.WinrtDoc, dummy, targetW);
+            PdfDocument renderDoc = (maxOutHeight <= 700 && sd.ThumbWinrtDoc != null) ? sd.ThumbWinrtDoc : sd.WinrtDoc;
+            Bitmap full = RenderTileFromDoc(renderDoc, dummy, targetW);
             if (full == null) return null;
             return DrawAnnotationsAndCrop(full, pno, vw, vh, card);
         }
@@ -7969,27 +8017,22 @@ namespace PdfSplitApp
         private void UpdateSplitHintsLayout()
         {
             if (_annotHintsPanel == null || _annotBarRef == null) return;
-            if (_gridMode)
+            bool show = !_gridMode && _activeTool == AnnotationTool.SplitLine;
+            if (!show)
             {
                 _annotHintsPanel.Visible = false;
                 if (_annotHintsSep != null) _annotHintsSep.Visible = false;
                 return;
             }
-            int nonHintRightW = _btnPdfLock.Width + _btnPdfLock.Margin.Horizontal
-                + _btnImageSig.Width + _btnImageSig.Margin.Horizontal + 18;
-            int optNeedW = (_annotOptions != null && _annotOptions.Controls.Count > 0)
-                ? Math.Min(560, _annotOptions.PreferredSize.Width + 6)
-                : 0;
-            int availForHints = _annotBarRef.ClientSize.Width - _annotBarRef.Padding.Horizontal
-                - _annotToolsFlowRef.Width - _annotSepRef.Width - nonHintRightW - optNeedW;
-            bool show = availForHints >= 122;
-            _annotHintsPanel.Visible = show;
-            if (_annotHintsSep != null) _annotHintsSep.Visible = show;
-            if (show)
+            if (_annotHintsPanel.Parent != _annotOptions || (_annotHintsSep != null && _annotHintsSep.Parent != _annotOptions))
             {
-                LayoutHintsPair(availForHints < 228);
+                if (!_syncingOptionsUi) RebuildAnnotOptionsPanel();
+                return;
             }
-            if (_activeTool == AnnotationTool.SplitLine && Math.Abs(_annotOptions.ClientSize.Width - _lastAnnotOptsWidth) >= 20 && !_syncingOptionsUi)
+            _annotHintsPanel.Visible = true;
+            if (_annotHintsSep != null) _annotHintsSep.Visible = true;
+            LayoutHintsPair(_annotOptions.ClientSize.Width < 500);
+            if (Math.Abs(_annotOptions.ClientSize.Width - _lastAnnotOptsWidth) >= 24 && !_syncingOptionsUi)
             {
                 RebuildAnnotOptionsPanel();
             }

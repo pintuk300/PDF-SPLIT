@@ -9,6 +9,8 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace PdfSplitApp
 {
@@ -1515,6 +1517,14 @@ namespace PdfSplitApp
 
         private static byte[] EncodeRgb24AsJpeg(byte[] rgb, int w, int h, long quality)
         {
+            int ow, oh;
+            return EncodeRgb24AsJpeg(rgb, w, h, quality, 0, out ow, out oh);
+        }
+
+        private static byte[] EncodeRgb24AsJpeg(byte[] rgb, int w, int h, long quality, int maxDim, out int outW, out int outH)
+        {
+            outW = w;
+            outH = h;
             var codec = GetJpegCodec();
             if (codec == null) return null;
             using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
@@ -1539,6 +1549,31 @@ namespace PdfSplitApp
                 }
                 finally { bmp.UnlockBits(bd); }
 
+                if (maxDim > 0 && (w > maxDim || h > maxDim))
+                {
+                    double s = Math.Min((double)maxDim / w, (double)maxDim / h);
+                    int nw = Math.Max(1, (int)Math.Round(w * s));
+                    int nh = Math.Max(1, (int)Math.Round(h * s));
+                    outW = nw;
+                    outH = nh;
+                    using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb))
+                    {
+                        using (var g = Graphics.FromImage(small))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                            g.PixelOffsetMode = PixelOffsetMode.Half;
+                            g.DrawImage(bmp, 0, 0, nw, nh);
+                        }
+                        using (var ep = new EncoderParameters(1))
+                        using (var ms = new MemoryStream())
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                            small.Save(ms, codec, ep);
+                            return ms.ToArray();
+                        }
+                    }
+                }
+
                 using (var ep = new EncoderParameters(1))
                 using (var ms = new MemoryStream())
                 {
@@ -1547,6 +1582,23 @@ namespace PdfSplitApp
                     return ms.ToArray();
                 }
             }
+        }
+
+        private sealed class JpxTranscodeJob
+        {
+            public int ObjId;
+            public byte[] RawData;
+            public PdfDict OrigDict;
+            public bool HasCsVal;
+            public bool IsPlainDeviceRgb;
+            public bool IsPlainDeviceGray;
+            public bool CompatibleCs3;
+            public bool HasSMask;
+            public bool HasMask;
+            public bool HasDecode;
+            public bool IsImageMask;
+            public PdfStream FullOverride;
+            public PdfStream ThumbOverride;
         }
 
         /// <summary>
@@ -1558,7 +1610,14 @@ namespace PdfSplitApp
         /// </summary>
         public static byte[] BuildFastPreviewPdf(PdfDocumentReader reader, out int transcodedCount, Action<int, int> onProgress)
         {
+            byte[] thumbBytes;
+            return BuildFastPreviewPdf(reader, out transcodedCount, out thumbBytes, onProgress);
+        }
+
+        public static byte[] BuildFastPreviewPdf(PdfDocumentReader reader, out int transcodedCount, out byte[] thumbPreviewBytes, Action<int, int> onProgress)
+        {
             transcodedCount = 0;
+            thumbPreviewBytes = null;
             if (reader == null || reader.IsEncrypted || reader.Trailer == null) return null;
             var rootRef = reader.Trailer.Get("Root") as PdfRef;
             if (rootRef == null) return null;
@@ -1577,85 +1636,139 @@ namespace PdfSplitApp
             if (jpxIds.Count == 0) return null;
             jpxIds.Sort();
 
-            var overrides = new Dictionary<int, PdfStream>();
+            // Pre-extract all PDF reader metadata sequentially (PdfDocumentReader is not thread-safe).
             int total = jpxIds.Count;
+            var jobs = new JpxTranscodeJob[total];
             for (int i = 0; i < total; i++)
             {
-                if (onProgress != null) onProgress(i, total);
                 int id = jpxIds[i];
                 var stm = reader.GetObject(id) as PdfStream;
                 if (stm == null) continue;
-
-                FastJpxDecoder.DecodedImage img;
-                if (!FastJpxDecoder.TryDecode(stm.RawData, out img)) continue;
 
                 var csVal = reader.Resolve(stm.Dict.Get("ColorSpace"));
                 var csName = csVal as PdfName;
                 bool isPlainDeviceRgb = (csName != null && csName.Name == "DeviceRGB");
                 bool isPlainDeviceGray = (csName != null && csName.Name == "DeviceGray");
-                bool hasSMask = stm.Dict.ContainsKey("SMask");
-                bool hasMask = stm.Dict.ContainsKey("Mask");
-                bool hasDecode = stm.Dict.ContainsKey("Decode");
-                var imgMaskVal = reader.Resolve(stm.Dict.Get("ImageMask")) as PdfBool;
-                bool isImageMask = (imgMaskVal != null && imgMaskVal.Value);
-
-                // Safe JPEG path only for large opaque plain DeviceRGB scans; everything else is 100% lossless FlateDecode!
-                bool useJpeg = (img.Components == 3 && isPlainDeviceRgb && !hasSMask && !hasMask && !hasDecode && !isImageMask &&
-                                (long)img.Width * img.Height > 256L * 256L);
-
-                byte[] newData = null;
-                string newFilter = null;
-                if (useJpeg)
+                bool compatibleCs3 = isPlainDeviceRgb;
+                if (!compatibleCs3 && csVal is PdfArray)
                 {
-                    newData = EncodeRgb24AsJpeg(img.Pixels, img.Width, img.Height, 92L);
-                    if (newData != null) newFilter = "DCTDecode";
-                }
-                if (newData == null)
-                {
-                    if (isImageMask) continue;
-                    // Skip implicit-JP2-colorspace images when PDF omits /ColorSpace and components==3 without DeviceRGB
-                    if (csVal == null && img.Components == 3) continue;
-                    bool compatibleCs3 = isPlainDeviceRgb;
-                    if (!compatibleCs3 && csVal is PdfArray)
+                    var csa = (PdfArray)csVal;
+                    var csKind = csa.Count >= 2 ? (reader.Resolve(csa[0]) as PdfName) : null;
+                    if (csKind != null && csKind.Name == "ICCBased")
                     {
-                        var csa = (PdfArray)csVal;
-                        var csKind = csa.Count >= 2 ? (reader.Resolve(csa[0]) as PdfName) : null;
-                        if (csKind != null && csKind.Name == "ICCBased")
+                        var iccStm = reader.Resolve(csa[1]) as PdfStream;
+                        var nVal = iccStm != null ? (reader.Resolve(iccStm.Dict.Get("N")) as PdfNum) : null;
+                        compatibleCs3 = (nVal != null && nVal.AsInt == 3);
+                    }
+                }
+                var imgMaskVal = reader.Resolve(stm.Dict.Get("ImageMask")) as PdfBool;
+                jobs[i] = new JpxTranscodeJob
+                {
+                    ObjId = id,
+                    RawData = stm.RawData,
+                    OrigDict = stm.Dict,
+                    HasCsVal = (csVal != null),
+                    IsPlainDeviceRgb = isPlainDeviceRgb,
+                    IsPlainDeviceGray = isPlainDeviceGray,
+                    CompatibleCs3 = compatibleCs3,
+                    HasSMask = stm.Dict.ContainsKey("SMask"),
+                    HasMask = stm.Dict.ContainsKey("Mask"),
+                    HasDecode = stm.Dict.ContainsKey("Decode"),
+                    IsImageMask = (imgMaskVal != null && imgMaskVal.Value)
+                };
+            }
+
+            // Decode JPX & encode preview streams in parallel across CPU cores!
+            int done = 0;
+            var popts = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount) };
+            Parallel.For(0, total, popts, i =>
+            {
+                var job = jobs[i];
+                if (job != null && job.RawData != null)
+                {
+                    FastJpxDecoder.DecodedImage img;
+                    if (FastJpxDecoder.TryDecode(job.RawData, out img))
+                    {
+                        bool useJpeg = (img.Components == 3 && job.IsPlainDeviceRgb && !job.HasSMask && !job.HasMask && !job.HasDecode && !job.IsImageMask &&
+                                        (long)img.Width * img.Height > 256L * 256L);
+
+                        byte[] newData = null;
+                        string newFilter = null;
+                        if (useJpeg)
                         {
-                            var iccStm = reader.Resolve(csa[1]) as PdfStream;
-                            var nVal = iccStm != null ? (reader.Resolve(iccStm.Dict.Get("N")) as PdfNum) : null;
-                            compatibleCs3 = (nVal != null && nVal.AsInt == img.Components);
+                            newData = EncodeRgb24AsJpeg(img.Pixels, img.Width, img.Height, 92L);
+                            if (newData != null) newFilter = "DCTDecode";
+                        }
+                        if (newData == null)
+                        {
+                            bool okFlate = !job.IsImageMask &&
+                                           ((img.Components == 1 && (!job.HasCsVal || job.IsPlainDeviceGray)) ||
+                                            (img.Components == 3 && job.HasCsVal && job.CompatibleCs3));
+                            if (okFlate)
+                            {
+                                newData = PdfObjectWriter.CompressZlibStatic(img.Pixels);
+                                newFilter = "FlateDecode";
+                            }
+                        }
+
+                        if (newData != null)
+                        {
+                            var newDict = new PdfDict();
+                            foreach (var k in job.OrigDict.Order)
+                            {
+                                if (k == "Filter" || k == "DecodeParms" || k == "Length") continue;
+                                newDict.Set(k, job.OrigDict.Get(k));
+                            }
+                            if (!job.HasCsVal && img.Components == 1)
+                                newDict.Set("ColorSpace", new PdfName("DeviceGray"));
+                            newDict.Set("Width", new PdfNum(img.Width));
+                            newDict.Set("Height", new PdfNum(img.Height));
+                            newDict.Set("BitsPerComponent", new PdfNum(8));
+                            newDict.Set("Filter", new PdfName(newFilter));
+                            newDict.Set("Length", new PdfNum(newData.Length));
+                            job.FullOverride = new PdfStream(newDict, newData);
+
+                            // Also build a tiny <=360px JPEG copy strictly for Grid View thumbnails so multi-image pages render in ~15ms!
+                            if (useJpeg && (img.Width > 400 || img.Height > 400))
+                            {
+                                int tw, th;
+                                byte[] thData = EncodeRgb24AsJpeg(img.Pixels, img.Width, img.Height, 74L, 360, out tw, out th);
+                                if (thData != null)
+                                {
+                                    var thDict = new PdfDict();
+                                    foreach (var k in job.OrigDict.Order)
+                                    {
+                                        if (k == "Filter" || k == "DecodeParms" || k == "Length") continue;
+                                        thDict.Set(k, job.OrigDict.Get(k));
+                                    }
+                                    thDict.Set("Width", new PdfNum(tw));
+                                    thDict.Set("Height", new PdfNum(th));
+                                    thDict.Set("BitsPerComponent", new PdfNum(8));
+                                    thDict.Set("Filter", new PdfName("DCTDecode"));
+                                    thDict.Set("Length", new PdfNum(thData.Length));
+                                    job.ThumbOverride = new PdfStream(thDict, thData);
+                                }
+                            }
                         }
                     }
-                    if ((img.Components == 1 && (csVal == null || isPlainDeviceGray)) || (img.Components == 3 && compatibleCs3))
-                    {
-                        newData = PdfObjectWriter.CompressZlibStatic(img.Pixels);
-                        newFilter = "FlateDecode";
-                    }
-                    else
-                    {
-                        continue;
-                    }
                 }
+                int cur = Interlocked.Increment(ref done);
+                if (onProgress != null) onProgress(cur, total);
+            });
 
-                var newDict = new PdfDict();
-                foreach (var k in stm.Dict.Order)
-                {
-                    if (k == "Filter" || k == "DecodeParms" || k == "Length") continue;
-                    newDict.Set(k, stm.Dict.Get(k));
-                }
-                if (csVal == null && img.Components == 1)
-                    newDict.Set("ColorSpace", new PdfName("DeviceGray"));
-                newDict.Set("Width", new PdfNum(img.Width));
-                newDict.Set("Height", new PdfNum(img.Height));
-                newDict.Set("BitsPerComponent", new PdfNum(8));
-                newDict.Set("Filter", new PdfName(newFilter));
-                newDict.Set("Length", new PdfNum(newData.Length));
-                overrides[id] = new PdfStream(newDict, newData);
+            var overrides = new Dictionary<int, PdfStream>();
+            var thumbOverrides = new Dictionary<int, PdfStream>();
+            for (int i = 0; i < total; i++)
+            {
+                var job = jobs[i];
+                if (job == null || job.FullOverride == null) continue;
+                overrides[job.ObjId] = job.FullOverride;
+                thumbOverrides[job.ObjId] = job.ThumbOverride ?? job.FullOverride;
             }
-            if (onProgress != null) onProgress(total, total);
             if (overrides.Count == 0) return null;
 
+            string ver = string.IsNullOrEmpty(reader.HeaderVersion) ? "1.4" : reader.HeaderVersion;
+            byte[] fullPreview = null;
             using (var writer = new PdfObjectWriter(reader))
             {
                 writer.StreamOverrides = overrides;
@@ -1665,11 +1778,33 @@ namespace PdfSplitApp
                 transcodedCount = overrides.Count;
                 using (var ms = new MemoryStream())
                 {
-                    string ver = string.IsNullOrEmpty(reader.HeaderVersion) ? "1.4" : reader.HeaderVersion;
                     writer.WriteToStream(ms, newRootRef.ObjNum, ver);
-                    return ms.ToArray();
+                    fullPreview = ms.ToArray();
                 }
             }
+
+            bool anyThumbDownscaled = false;
+            for (int i = 0; i < total; i++)
+            {
+                if (jobs[i] != null && jobs[i].ThumbOverride != null) { anyThumbDownscaled = true; break; }
+            }
+            if (anyThumbDownscaled)
+            {
+                using (var tWriter = new PdfObjectWriter(reader))
+                {
+                    tWriter.StreamOverrides = thumbOverrides;
+                    var tRootRef = tWriter.CloneValue(rootRef) as PdfRef;
+                    if (tRootRef != null)
+                    {
+                        using (var tms = new MemoryStream())
+                        {
+                            tWriter.WriteToStream(tms, tRootRef.ObjNum, ver);
+                            thumbPreviewBytes = tms.ToArray();
+                        }
+                    }
+                }
+            }
+            return fullPreview;
         }
 
         private static HashSet<int> CollectReachableObjectIds(PdfDocumentReader reader, PdfRef rootRef)
