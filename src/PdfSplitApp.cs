@@ -890,39 +890,40 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); if (!Enabled) { _hover = false; _pressed = false; } Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(AnnotToolButton.ResolveOpaqueBackColor(this));
 
             var r = new RectangleF(1.75f, 1.75f, Width - 3.5f, Height - 3.5f);
             Color stroke = !Enabled
-                ? Color.FromArgb(182, 192, 204)
-                : (_pressed ? Color.FromArgb(29, 78, 216) : (_hover ? Color.FromArgb(15, 23, 42) : Color.FromArgb(71, 85, 105)));
+                ? Color.FromArgb(166, 166, 166)
+                : (_pressed ? Color.FromArgb(12, 66, 132) : (_hover ? Color.FromArgb(15, 82, 160) : Color.FromArgb(20, 100, 190)));
             Color fill = !Enabled
                 ? Color.Transparent
-                : (_pressed ? Color.FromArgb(219, 234, 254) : (_hover ? Color.FromArgb(241, 245, 249) : Color.Transparent));
+                : (_pressed ? Color.FromArgb(219, 234, 254) : (_hover ? Color.FromArgb(239, 246, 255) : Color.Transparent));
 
             if (fill != Color.Transparent)
             {
                 using (var fb = new SolidBrush(fill))
                     g.FillEllipse(fb, r);
             }
-            using (var pen = new Pen(stroke, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var pen = new Pen(stroke, 1.75f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
             {
                 g.DrawEllipse(pen, r);
                 float cx = Width * 0.5f;
                 float cy = Height * 0.5f;
                 float dir = _isUp ? -1f : 1f;
-                g.DrawLine(pen, cx, cy - 4.6f * dir, cx, cy + 4.4f * dir);
+                g.DrawLine(pen, cx, cy - 4.7f * dir, cx, cy + 4.5f * dir);
                 g.DrawLines(pen, new PointF[]
                 {
-                    new PointF(cx - 3.7f, cy + 0.9f * dir),
-                    new PointF(cx, cy + 4.6f * dir),
-                    new PointF(cx + 3.7f, cy + 0.9f * dir)
+                    new PointF(cx - 3.8f, cy + 0.8f * dir),
+                    new PointF(cx, cy + 4.7f * dir),
+                    new PointF(cx + 3.8f, cy + 0.8f * dir)
                 });
             }
         }
