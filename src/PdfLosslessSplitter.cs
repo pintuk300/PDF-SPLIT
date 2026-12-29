@@ -177,10 +177,25 @@ namespace PdfSplitApp
         private readonly Dictionary<int, XRefEntry> _xref = new Dictionary<int, XRefEntry>();
         private readonly Dictionary<int, PdfVal> _objCache = new Dictionary<int, PdfVal>();
         private readonly Dictionary<int, Dictionary<int, PdfVal>> _objStmCache = new Dictionary<int, Dictionary<int, PdfVal>>();
+        private readonly HashSet<int> _loadingObjs = new HashSet<int>();
+        private readonly HashSet<int> _loadingObjStms = new HashSet<int>();
+        private Func<int, int, byte[], byte[]> _streamDecryptor;
         public PdfDict Trailer { get; private set; }
         public string HeaderVersion { get; private set; }
         public bool IsEncrypted { get; private set; }
         public IEnumerable<int> GetXRefObjectNumbers() { return _xref.Keys; }
+        internal void SetStreamDecryptor(Func<int, int, byte[], byte[]> fn)
+        {
+            _streamDecryptor = fn;
+            _objCache.Clear();
+            _objStmCache.Clear();
+        }
+        internal bool TryGetXRefEntry(int objNum, out byte type, out long offset, out int gen)
+        {
+            XRefEntry e;
+            if (_xref.TryGetValue(objNum, out e)) { type = e.Type; offset = e.Offset; gen = e.Gen; return true; }
+            type = 0; offset = 0; gen = 0; return false;
+        }
 
         public PdfDocumentReader(byte[] data)
         {
@@ -221,6 +236,11 @@ namespace PdfSplitApp
                     PdfDict tr = ParseXRefAt(pos);
                     if (tr == null) break;
                     if (Trailer == null) Trailer = tr;
+                    else
+                    {
+                        foreach (var k in tr.Order)
+                            if (!Trailer.ContainsKey(k)) Trailer.Set(k, tr.Get(k));
+                    }
                     loadedAny = true;
 
                     // Hybrid xref stream (/XRefStm)
@@ -314,30 +334,43 @@ namespace PdfSplitApp
                 var typeName = stm.Dict.Get("Type") as PdfName;
                 if (typeName == null || typeName.Name != "XRef") return null;
 
-                byte[] decoded = DecodeStream(stm);
-                var wArr = stm.Dict.Get("W") as PdfArray;
+                byte[] decoded;
+                try { decoded = DecodeStream(stm); }
+                catch { return null; }
+                var wArr = Resolve(stm.Dict.Get("W")) as PdfArray;
                 if (wArr == null || wArr.Count != 3) return null;
-                int w0 = ((PdfNum)wArr[0]).AsInt;
-                int w1 = ((PdfNum)wArr[1]).AsInt;
-                int w2 = ((PdfNum)wArr[2]).AsInt;
-                int rowSize = w0 + w1 + w2;
-                if (rowSize <= 0) return null;
+                var wn0 = Resolve(wArr[0]) as PdfNum;
+                var wn1 = Resolve(wArr[1]) as PdfNum;
+                var wn2 = Resolve(wArr[2]) as PdfNum;
+                if (wn0 == null || wn1 == null || wn2 == null) return null;
+                int w0 = wn0.AsInt;
+                int w1 = wn1.AsInt;
+                int w2 = wn2.AsInt;
+                if (w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8) return null;
+                long rowSizeL = (long)w0 + w1 + w2;
+                if (rowSizeL <= 0 || rowSizeL > int.MaxValue) return null;
+                int rowSize = (int)rowSizeL;
 
-                var sizeNum = stm.Dict.Get("Size") as PdfNum;
+                var sizeNum = Resolve(stm.Dict.Get("Size")) as PdfNum;
                 int maxSize = sizeNum != null ? sizeNum.AsInt : 0;
                 var ranges = new List<int[]>();
-                var indexArr = stm.Dict.Get("Index") as PdfArray;
+                var indexArr = Resolve(stm.Dict.Get("Index")) as PdfArray;
                 if (indexArr != null && indexArr.Count >= 2)
                 {
                     for (int i = 0; i + 1 < indexArr.Count; i += 2)
-                        ranges.Add(new[] { ((PdfNum)indexArr[i]).AsInt, ((PdfNum)indexArr[i + 1]).AsInt });
+                    {
+                        var r0 = Resolve(indexArr[i]) as PdfNum;
+                        var r1 = Resolve(indexArr[i + 1]) as PdfNum;
+                        if (r0 == null || r1 == null || r1.AsInt < 0) continue;
+                        ranges.Add(new[] { r0.AsInt, r1.AsInt });
+                    }
                 }
-                else
+                else if (maxSize > 0)
                 {
                     ranges.Add(new[] { 0, maxSize });
                 }
 
-                int ptr = 0;
+                long ptr = 0;
                 foreach (var r in ranges)
                 {
                     int startObj = r[0];
@@ -345,10 +378,11 @@ namespace PdfSplitApp
                     for (int i = 0; i < cnt; i++)
                     {
                         if (ptr + rowSize > decoded.Length) break;
-                        long f0 = (w0 == 0) ? 1 : ReadBigEndian(decoded, ptr, w0);
-                        long f1 = (w1 == 0) ? 0 : ReadBigEndian(decoded, ptr + w0, w1);
-                        long f2 = (w2 == 0) ? 0 : ReadBigEndian(decoded, ptr + w0 + w1, w2);
+                        long f0 = (w0 == 0) ? 1 : ReadBigEndian(decoded, (int)ptr, w0);
+                        long f1 = (w1 == 0) ? 0 : ReadBigEndian(decoded, (int)ptr + w0, w1);
+                        long f2 = (w2 == 0) ? 0 : ReadBigEndian(decoded, (int)ptr + w0 + w1, w2);
                         ptr += rowSize;
+                        if (f0 < 0 || f0 > 2) continue;
 
                         int curObj = startObj + i;
                         if (!_xref.ContainsKey(curObj))
@@ -394,6 +428,8 @@ namespace PdfSplitApp
                     }
                 }
                 else if (_data[i] == (byte)'t' && i + 7 <= len &&
+                         (i == 0 || _data[i - 1] == '\n' || _data[i - 1] == '\r' || _data[i - 1] == ' ' || _data[i - 1] == '\t') &&
+                         (i + 7 == len || _data[i + 7] == '\n' || _data[i + 7] == '\r' || _data[i + 7] == ' ' || _data[i + 7] == '\t' || _data[i + 7] == '<') &&
                          _data[i + 1] == (byte)'r' && _data[i + 2] == (byte)'a' &&
                          _data[i + 3] == (byte)'i' && _data[i + 4] == (byte)'l' &&
                          _data[i + 5] == (byte)'e' && _data[i + 6] == (byte)'r')
@@ -463,6 +499,9 @@ namespace PdfSplitApp
                 return PdfNull.Instance;
 
             PdfVal result = PdfNull.Instance;
+            if (!_loadingObjs.Add(objNum)) return PdfNull.Instance;
+            try
+            {
             if (entry.Type == 1)
             {
                 if (entry.Offset >= 0 && entry.Offset < _data.Length)
@@ -495,38 +534,57 @@ namespace PdfSplitApp
 
             _objCache[objNum] = result;
             return result;
+            }
+            finally { _loadingObjs.Remove(objNum); }
         }
 
         private Dictionary<int, PdfVal> LoadObjectStream(int stmObjNum)
         {
             var dict = new Dictionary<int, PdfVal>();
-            var stm = GetObject(stmObjNum) as PdfStream;
-            if (stm == null) return dict;
-            byte[] dec = DecodeStream(stm);
-            var nNum = stm.Dict.Get("N") as PdfNum;
-            var firstNum = stm.Dict.Get("First") as PdfNum;
-            if (nNum == null || firstNum == null) return dict;
-            int n = nNum.AsInt;
-            int first = firstNum.AsInt;
+            if (!_loadingObjStms.Add(stmObjNum)) return dict;
+            try
+            {
+                var stm = GetObject(stmObjNum) as PdfStream;
+                if (stm == null) return dict;
+                PdfStream toDecode = stm;
+                if (_streamDecryptor != null && IsEncrypted)
+                {
+                    XRefEntry se;
+                    int sGen = _xref.TryGetValue(stmObjNum, out se) ? se.Gen : 0;
+                    byte[] decRaw = _streamDecryptor(stmObjNum, sGen, stm.RawData);
+                    toDecode = new PdfStream(stm.Dict, decRaw);
+                }
+                byte[] dec;
+                try { dec = DecodeStream(toDecode); }
+                catch { return dict; }
+                var nNum = Resolve(stm.Dict.Get("N")) as PdfNum;
+                var firstNum = Resolve(stm.Dict.Get("First")) as PdfNum;
+                if (nNum == null || firstNum == null) return dict;
+                int n = nNum.AsInt;
+                int first = firstNum.AsInt;
+                if (n <= 0 || first < 0 || first > dec.Length || n > dec.Length) return dict;
 
-            var hdrLex = new Lexer(dec, 0);
-            var pairs = new int[n, 2];
-            for (int i = 0; i < n; i++)
-            {
-                int o, rel;
-                if (!hdrLex.TryReadInt(out o) || !hdrLex.TryReadInt(out rel)) break;
-                pairs[i, 0] = o;
-                pairs[i, 1] = rel;
+                var hdrLex = new Lexer(dec, 0);
+                var pairs = new int[n, 2];
+                for (int i = 0; i < n; i++)
+                {
+                    int o, rel;
+                    if (!hdrLex.TryReadInt(out o) || !hdrLex.TryReadInt(out rel)) break;
+                    if (rel < 0) continue;
+                    pairs[i, 0] = o;
+                    pairs[i, 1] = rel;
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    int o = pairs[i, 0];
+                    long offL = (long)first + pairs[i, 1];
+                    if (o <= 0 || offL < first || offL >= dec.Length) continue;
+                    var objLex = new Lexer(dec, (int)offL);
+                    dict[o] = objLex.ParseObject(this) ?? PdfNull.Instance;
+                }
+                return dict;
             }
-            for (int i = 0; i < n; i++)
-            {
-                int o = pairs[i, 0];
-                int off = first + pairs[i, 1];
-                if (o <= 0 || off < 0 || off >= dec.Length) continue;
-                var objLex = new Lexer(dec, off);
-                dict[o] = objLex.ParseObject(this) ?? PdfNull.Instance;
-            }
-            return dict;
+            finally { _loadingObjStms.Remove(stmObjNum); }
         }
 
         public byte[] DecodeStream(PdfStream stm)
@@ -554,6 +612,7 @@ namespace PdfSplitApp
                     filters.Add(fn != null ? fn.Name : "");
                     PdfDict pd = null;
                     if (pa != null && i < pa.Count) pd = Resolve(pa[i]) as PdfDict;
+                    else if (pa == null && fa.Count == 1 && parmsVal is PdfDict) pd = (PdfDict)parmsVal;
                     parmsList.Add(pd);
                 }
             }
@@ -622,9 +681,14 @@ namespace PdfSplitApp
                 if ((cmf & 0x0F) == 8 && ((cmf << 8) + flg) % 31 == 0)
                 {
                     off = 2;
-                    if ((flg & 0x20) != 0) off += 4;
+                    if ((flg & 0x20) != 0)
+                    {
+                        if (input.Length < 6) throw new InvalidDataException("Truncated zlib FDICT header.");
+                        off += 4;
+                    }
                 }
             }
+            if (off >= input.Length) return new byte[0];
             try
             {
                 using (var src = new MemoryStream(input, off, input.Length - off))
@@ -660,12 +724,17 @@ namespace PdfSplitApp
             int cols = colNum != null ? colNum.AsInt : 1;
             int colors = colorsNum != null ? colorsNum.AsInt : 1;
             int bpc = bpcNum != null ? bpcNum.AsInt : 8;
-            int bpp = Math.Max(1, (colors * bpc + 7) / 8);
-            int rowBytes = (cols * colors * bpc + 7) / 8;
+            if (cols <= 0 || colors <= 0 || bpc <= 0) return data;
+            long bppL = ((long)colors * bpc + 7L) / 8L;
+            long rowBytesL = ((long)cols * colors * bpc + 7L) / 8L;
+            if (bppL <= 0 || rowBytesL <= 0 || rowBytesL >= int.MaxValue) return data;
+            int bpp = (int)bppL;
+            int rowBytes = (int)rowBytesL;
 
             if (pred == 2)
             {
-                if (bpc != 8) return data;
+                if (bpc != 8)
+                    throw new NotSupportedException("Unsupported TIFF Predictor 2 BitsPerComponent: " + bpc);
                 byte[] outBuf = (byte[])data.Clone();
                 for (int r = 0; r < outBuf.Length; r += rowBytes)
                 {
@@ -822,7 +891,13 @@ namespace PdfSplitApp
 
         private void WalkPages(PdfVal nodeRef, double[] inhMedia, double[] inhCrop, int inhRotate, PdfDict inhRes, List<PdfPageInfo> outPages)
         {
+            WalkPages(nodeRef, inhMedia, inhCrop, inhRotate, inhRes, outPages, new HashSet<int>());
+        }
+
+        private void WalkPages(PdfVal nodeRef, double[] inhMedia, double[] inhCrop, int inhRotate, PdfDict inhRes, List<PdfPageInfo> outPages, HashSet<int> visited)
+        {
             int objNum = (nodeRef is PdfRef) ? ((PdfRef)nodeRef).ObjNum : -1;
+            if (objNum > 0 && !visited.Add(objNum)) return;
             var dict = Resolve(nodeRef) as PdfDict;
             if (dict == null) return;
 
@@ -847,7 +922,7 @@ namespace PdfSplitApp
                 if (kids != null)
                 {
                     foreach (var kid in kids.Items)
-                        WalkPages(kid, curMedia, curCrop, curRotate, curRes, outPages);
+                        WalkPages(kid, curMedia, curCrop, curRotate, curRes, outPages, visited);
                 }
             }
             else
@@ -1070,8 +1145,11 @@ namespace PdfSplitApp
                     return n1;
                 }
 
-                // Unexpected token: skip one token
-                while (Pos < _buf.Length && !IsDelimOrWS(_buf[Pos])) Pos++;
+                // Unexpected token: skip at least one byte (handles stray delimiters like ), >, }, {)
+                if (Pos < _buf.Length && IsDelimOrWS(_buf[Pos]))
+                    Pos++;
+                else
+                    while (Pos < _buf.Length && !IsDelimOrWS(_buf[Pos])) Pos++;
                 return null;
             }
 
@@ -1090,7 +1168,7 @@ namespace PdfSplitApp
                     }
                 }
 
-                if (length >= 0 && start + length <= _buf.Length)
+                if (length >= 0 && (long)start + length <= _buf.Length)
                 {
                     int check = start + length;
                     while (check < _buf.Length && (_buf[check] == ' ' || _buf[check] == '\t' || _buf[check] == '\r' || _buf[check] == '\n')) check++;
@@ -1150,10 +1228,16 @@ namespace PdfSplitApp
                 return -1;
             }
 
+            private int _nestDepth = 0;
+
             private PdfDict ParseDict(PdfDocumentReader reader)
             {
                 Pos += 2; // <<
                 var dict = new PdfDict();
+                if (_nestDepth >= 128) return dict;
+                _nestDepth++;
+                try
+                {
                 while (Pos < _buf.Length)
                 {
                     SkipWS();
@@ -1168,12 +1252,18 @@ namespace PdfSplitApp
                     if (val != null) dict.Set(name.Name, val);
                 }
                 return dict;
+                }
+                finally { _nestDepth--; }
             }
 
             private PdfArray ParseArray(PdfDocumentReader reader)
             {
                 Pos++; // [
                 var arr = new PdfArray();
+                if (_nestDepth >= 128) return arr;
+                _nestDepth++;
+                try
+                {
                 while (Pos < _buf.Length)
                 {
                     SkipWS();
@@ -1182,6 +1272,8 @@ namespace PdfSplitApp
                     if (item != null) arr.Items.Add(item);
                 }
                 return arr;
+                }
+                finally { _nestDepth--; }
             }
 
             private PdfName ParseName()
@@ -1467,12 +1559,13 @@ namespace PdfSplitApp
         public static byte[] BuildFastPreviewPdf(PdfDocumentReader reader, out int transcodedCount, Action<int, int> onProgress)
         {
             transcodedCount = 0;
-            if (reader == null || reader.Trailer == null) return null;
+            if (reader == null || reader.IsEncrypted || reader.Trailer == null) return null;
             var rootRef = reader.Trailer.Get("Root") as PdfRef;
             if (rootRef == null) return null;
 
+            var reachable = CollectReachableObjectIds(reader, rootRef);
             var jpxIds = new List<int>();
-            foreach (int id in reader.GetXRefObjectNumbers())
+            foreach (int id in reachable)
             {
                 var stm = reader.GetObject(id) as PdfStream;
                 if (stm == null) continue;
@@ -1519,9 +1612,22 @@ namespace PdfSplitApp
                 }
                 if (newData == null)
                 {
+                    if (isImageMask) continue;
                     // Skip implicit-JP2-colorspace images when PDF omits /ColorSpace and components==3 without DeviceRGB
                     if (csVal == null && img.Components == 3) continue;
-                    if (img.Components == 1 || isPlainDeviceRgb || (csVal != null && !isPlainDeviceGray && img.Components == 3))
+                    bool compatibleCs3 = isPlainDeviceRgb;
+                    if (!compatibleCs3 && csVal is PdfArray)
+                    {
+                        var csa = (PdfArray)csVal;
+                        var csKind = csa.Count >= 2 ? (reader.Resolve(csa[0]) as PdfName) : null;
+                        if (csKind != null && csKind.Name == "ICCBased")
+                        {
+                            var iccStm = reader.Resolve(csa[1]) as PdfStream;
+                            var nVal = iccStm != null ? (reader.Resolve(iccStm.Dict.Get("N")) as PdfNum) : null;
+                            compatibleCs3 = (nVal != null && nVal.AsInt == img.Components);
+                        }
+                    }
+                    if ((img.Components == 1 && (csVal == null || isPlainDeviceGray)) || (img.Components == 3 && compatibleCs3))
                     {
                         newData = PdfObjectWriter.CompressZlibStatic(img.Pixels);
                         newFilter = "FlateDecode";
@@ -1538,6 +1644,8 @@ namespace PdfSplitApp
                     if (k == "Filter" || k == "DecodeParms" || k == "Length") continue;
                     newDict.Set(k, stm.Dict.Get(k));
                 }
+                if (csVal == null && img.Components == 1)
+                    newDict.Set("ColorSpace", new PdfName("DeviceGray"));
                 newDict.Set("Width", new PdfNum(img.Width));
                 newDict.Set("Height", new PdfNum(img.Height));
                 newDict.Set("BitsPerComponent", new PdfNum(8));
@@ -1548,18 +1656,62 @@ namespace PdfSplitApp
             if (onProgress != null) onProgress(total, total);
             if (overrides.Count == 0) return null;
 
-            var writer = new PdfObjectWriter(reader);
-            writer.StreamOverrides = overrides;
-            var newRootRef = writer.CloneValue(rootRef) as PdfRef;
-            if (newRootRef == null) return null;
-
-            transcodedCount = overrides.Count;
-            using (var ms = new MemoryStream())
+            using (var writer = new PdfObjectWriter(reader))
             {
-                string ver = string.IsNullOrEmpty(reader.HeaderVersion) ? "1.4" : reader.HeaderVersion;
-                writer.WriteToStream(ms, newRootRef.ObjNum, ver);
-                return ms.ToArray();
+                writer.StreamOverrides = overrides;
+                var newRootRef = writer.CloneValue(rootRef) as PdfRef;
+                if (newRootRef == null) return null;
+
+                transcodedCount = overrides.Count;
+                using (var ms = new MemoryStream())
+                {
+                    string ver = string.IsNullOrEmpty(reader.HeaderVersion) ? "1.4" : reader.HeaderVersion;
+                    writer.WriteToStream(ms, newRootRef.ObjNum, ver);
+                    return ms.ToArray();
+                }
             }
+        }
+
+        private static HashSet<int> CollectReachableObjectIds(PdfDocumentReader reader, PdfRef rootRef)
+        {
+            var visited = new HashSet<int>();
+            var stack = new Stack<PdfVal>();
+            stack.Push(rootRef);
+            while (stack.Count > 0)
+            {
+                PdfVal cur = stack.Pop();
+                if (cur is PdfRef)
+                {
+                    int id = ((PdfRef)cur).ObjNum;
+                    if (id <= 0 || !visited.Add(id)) continue;
+                    PdfVal resolved = null;
+                    try { resolved = reader.GetObject(id); } catch { }
+                    if (resolved != null) stack.Push(resolved);
+                }
+                else if (cur is PdfDict)
+                {
+                    var d = (PdfDict)cur;
+                    foreach (var k in d.Order)
+                    {
+                        var cv = d.Get(k);
+                        if (cv != null) stack.Push(cv);
+                    }
+                }
+                else if (cur is PdfArray)
+                {
+                    var a = (PdfArray)cur;
+                    for (int i = 0; i < a.Count; i++)
+                    {
+                        if (a[i] != null) stack.Push(a[i]);
+                    }
+                }
+                else if (cur is PdfStream)
+                {
+                    var s = (PdfStream)cur;
+                    if (s.Dict != null) stack.Push(s.Dict);
+                }
+            }
+            return visited;
         }
 
         public static byte[] BuildSinglePageTiledPreview(string inputPath, int pageIndex, double tileHeightPts, out List<double[]> tileRanges)
@@ -1578,7 +1730,8 @@ namespace PdfSplitApp
             var p = pages[pageIndex];
             double vw = p.VisualWidthPts;
             double vh = p.VisualHeightPts;
-            if (tileHeightPts < 200) tileHeightPts = 1200;
+            if (double.IsNaN(tileHeightPts) || double.IsInfinity(tileHeightPts) || tileHeightPts < 200) tileHeightPts = 1200;
+            if (tileHeightPts > 12000) tileHeightPts = 12000;
 
             tileRanges = new List<double[]>();
             double cur = 0;
@@ -1589,8 +1742,11 @@ namespace PdfSplitApp
                 tileRanges.Add(new[] { cur, next });
                 cur = next;
             }
+            if (tileRanges.Count == 0)
+                tileRanges.Add(new[] { 0.0, Math.Max(1.0, vh) });
 
-            var writer = new PdfObjectWriter(reader);
+            using (var writer = new PdfObjectWriter(reader))
+            {
             int pagesRootId = writer.ReserveId();
             var outPageIds = new List<int>();
 
@@ -1661,6 +1817,7 @@ namespace PdfSplitApp
                 writer.WriteToStream(ms, catalogId, outVersion);
                 return ms.ToArray();
             }
+            }
         }
 
         private static string ComputeSliceMatrix(PdfPageInfo p, double vx0, double vyBot)
@@ -1719,7 +1876,8 @@ namespace PdfSplitApp
             if (pages.Count == 0)
                 throw new InvalidOperationException("PDF me koi page nahi mila.");
 
-            var writer = new PdfObjectWriter(reader);
+            using (var writer = new PdfObjectWriter(reader))
+            {
             int pagesRootId = writer.ReserveId();
             var outPageIds = new List<int>();
             // Map (pageIndex, sliceIndex) -> emitted object id so customOrder can reorder 100% losslessly!
@@ -1939,6 +2097,7 @@ namespace PdfSplitApp
             }
 
             return outPageIds.Count;
+            }
         }
 
         public static bool TryInspectJpeg(byte[] data, out int width, out int height, out int components, out bool isProgressive)
@@ -2484,17 +2643,17 @@ namespace PdfSplitApp
             new LadderRung { ImgQ = 78, ImgMaxDim = 1500, VecMode = 0, VecW = 0,    VecQ = 0 },
             new LadderRung { ImgQ = 72, ImgMaxDim = 1360, VecMode = 0, VecW = 0,    VecQ = 0 },
             new LadderRung { ImgQ = 64, ImgMaxDim = 1220, VecMode = 0, VecW = 0,    VecQ = 0 },
-            new LadderRung { ImgQ = 76, ImgMaxDim = 1400, VecMode = 1, VecW = 1320, VecQ = 76 },
-            new LadderRung { ImgQ = 68, ImgMaxDim = 1280, VecMode = 1, VecW = 1180, VecQ = 68 },
-            new LadderRung { ImgQ = 60, ImgMaxDim = 1160, VecMode = 1, VecW = 1060, VecQ = 60 },
-            new LadderRung { ImgQ = 52, ImgMaxDim = 1060, VecMode = 1, VecW = 960,  VecQ = 52 },
-            new LadderRung { ImgQ = 44, ImgMaxDim = 960,  VecMode = 1, VecW = 860,  VecQ = 44 },
-            new LadderRung { ImgQ = 38, ImgMaxDim = 880,  VecMode = 1, VecW = 790,  VecQ = 38 },
-            new LadderRung { ImgQ = 32, ImgMaxDim = 800,  VecMode = 1, VecW = 720,  VecQ = 32 },
-            new LadderRung { ImgQ = 26, ImgMaxDim = 720,  VecMode = 1, VecW = 650,  VecQ = 26 },
-            new LadderRung { ImgQ = 20, ImgMaxDim = 640,  VecMode = 1, VecW = 590,  VecQ = 20 },
-            new LadderRung { ImgQ = 24, ImgMaxDim = 680,  VecMode = 2, VecW = 640,  VecQ = 24 },
-            new LadderRung { ImgQ = 18, ImgMaxDim = 580,  VecMode = 2, VecW = 550,  VecQ = 18 },
+            new LadderRung { ImgQ = 60, ImgMaxDim = 1160, VecMode = 1, VecW = 1220, VecQ = 68 },
+            new LadderRung { ImgQ = 56, ImgMaxDim = 1100, VecMode = 1, VecW = 1120, VecQ = 62 },
+            new LadderRung { ImgQ = 52, ImgMaxDim = 1040, VecMode = 1, VecW = 1020, VecQ = 56 },
+            new LadderRung { ImgQ = 48, ImgMaxDim = 980,  VecMode = 1, VecW = 940,  VecQ = 50 },
+            new LadderRung { ImgQ = 42, ImgMaxDim = 920,  VecMode = 1, VecW = 860,  VecQ = 44 },
+            new LadderRung { ImgQ = 36, ImgMaxDim = 840,  VecMode = 1, VecW = 790,  VecQ = 38 },
+            new LadderRung { ImgQ = 31, ImgMaxDim = 770,  VecMode = 1, VecW = 720,  VecQ = 32 },
+            new LadderRung { ImgQ = 26, ImgMaxDim = 700,  VecMode = 1, VecW = 650,  VecQ = 26 },
+            new LadderRung { ImgQ = 21, ImgMaxDim = 640,  VecMode = 1, VecW = 590,  VecQ = 21 },
+            new LadderRung { ImgQ = 19, ImgMaxDim = 600,  VecMode = 2, VecW = 560,  VecQ = 19 },
+            new LadderRung { ImgQ = 17, ImgMaxDim = 550,  VecMode = 2, VecW = 520,  VecQ = 17 },
             new LadderRung { ImgQ = 15, ImgMaxDim = 500,  VecMode = 2, VecW = 480,  VecQ = 15 }
         };
 
@@ -2617,8 +2776,7 @@ namespace PdfSplitApp
                     return bestPages;
                 }
 
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                File.Move(bestPath, outputPath);
+                ReplaceFileAtomically(bestPath, outputPath);
                 return bestPages;
             }
             finally
@@ -2718,16 +2876,14 @@ namespace PdfSplitApp
 
                 if (bestFitIdx >= 0 && File.Exists(bestFitPath))
                 {
-                    if (File.Exists(outputPath)) File.Delete(outputPath);
-                    File.Move(bestFitPath, outputPath);
+                    ReplaceFileAtomically(bestFitPath, outputPath);
                     achievedQuality = (int)AdaptiveLadder[bestFitIdx].ImgQ;
                     achievedMaxDim = AdaptiveLadder[bestFitIdx].ImgMaxDim;
                     return bestFitPages;
                 }
                 if (File.Exists(smallestPath))
                 {
-                    if (File.Exists(outputPath)) File.Delete(outputPath);
-                    File.Move(smallestPath, outputPath);
+                    ReplaceFileAtomically(smallestPath, outputPath);
                     achievedQuality = (int)AdaptiveLadder[smallestIdx].ImgQ;
                     achievedMaxDim = AdaptiveLadder[smallestIdx].ImgMaxDim;
                     return smallestPages;
@@ -2782,7 +2938,8 @@ namespace PdfSplitApp
             var imageEffSize = new Dictionary<int, double[]>(); // docId -> [rawW, rawH, baseRot]
 
             string outVersion = "1.4";
-            var writer = new PdfObjectWriter(null);
+            using (var writer = new PdfObjectWriter(null))
+            {
             writer.CompressPreset = compressPreset;
             writer.CustomCompressOpts = customOpts;
             int pagesRootId = writer.ReserveId();
@@ -2865,41 +3022,49 @@ namespace PdfSplitApp
                                 {
                                     using (var ms = new MemoryStream(srcDoc.Bytes))
                                     using (var rawImg = Image.FromStream(ms, false, false))
-                                    using (var b24 = new Bitmap(ow, oh, PixelFormat.Format24bppRgb))
                                     {
-                                        using (var g = Graphics.FromImage(b24))
+                                        double jScale = 1.0;
+                                        const int J_MAX_DIM = 3600;
+                                        if (rawImg.Width > J_MAX_DIM || rawImg.Height > J_MAX_DIM)
+                                            jScale = Math.Min((double)J_MAX_DIM / rawImg.Width, (double)J_MAX_DIM / rawImg.Height);
+                                        int targetW = Math.Max(1, (int)Math.Round(rawImg.Width * jScale));
+                                        int targetH = Math.Max(1, (int)Math.Round(rawImg.Height * jScale));
+                                        using (var b24 = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
                                         {
-                                            g.Clear(Color.White);
-                                            g.DrawImage(rawImg, 0, 0, rawImg.Width, rawImg.Height);
-                                        }
-                                        // Apply EXIF rotation/flip to match ReadRawRgb24Flate orientation
-                                        if (srcDoc.ExifRotate != 0 || srcDoc.ExifFlipped)
-                                        {
-                                            RotateFlipType rf = RotateFlipType.RotateNoneFlipNone;
-                                            if (srcDoc.ExifFlipped)
+                                            using (var g = Graphics.FromImage(b24))
                                             {
-                                                if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipX;
-                                                else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipX;
-                                                else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipX;
-                                                else rf = RotateFlipType.RotateNoneFlipX;
+                                                g.Clear(Color.White);
+                                                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                                g.DrawImage(rawImg, 0, 0, targetW, targetH);
                                             }
-                                            else
+                                            if (srcDoc.ExifRotate != 0 || srcDoc.ExifFlipped)
                                             {
-                                                if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipNone;
-                                                else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipNone;
-                                                else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipNone;
+                                                RotateFlipType rf = RotateFlipType.RotateNoneFlipNone;
+                                                if (srcDoc.ExifFlipped)
+                                                {
+                                                    if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipX;
+                                                    else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipX;
+                                                    else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipX;
+                                                    else rf = RotateFlipType.RotateNoneFlipX;
+                                                }
+                                                else
+                                                {
+                                                    if (srcDoc.ExifRotate == 90) rf = RotateFlipType.Rotate90FlipNone;
+                                                    else if (srcDoc.ExifRotate == 180) rf = RotateFlipType.Rotate180FlipNone;
+                                                    else if (srcDoc.ExifRotate == 270) rf = RotateFlipType.Rotate270FlipNone;
+                                                }
+                                                if (rf != RotateFlipType.RotateNoneFlipNone) b24.RotateFlip(rf);
                                             }
-                                            if (rf != RotateFlipType.RotateNoneFlipNone) b24.RotateFlip(rf);
-                                        }
-                                        var codec = GetJpegCodec();
-                                        if (codec != null)
-                                        {
-                                            using (var ep = new EncoderParameters(1))
-                                            using (var oms = new MemoryStream())
+                                            var codec = GetJpegCodec();
+                                            if (codec != null)
                                             {
-                                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
-                                                b24.Save(oms, codec, ep);
-                                                baseJpg = oms.ToArray();
+                                                using (var ep = new EncoderParameters(1))
+                                                using (var oms = new MemoryStream())
+                                                {
+                                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                                                    b24.Save(oms, codec, ep);
+                                                    baseJpg = oms.ToArray();
+                                                }
                                             }
                                         }
                                     }
@@ -3067,7 +3232,10 @@ namespace PdfSplitApp
                             csD.Set("Length", new PdfNum(cmdB.Length));
                             PdfVal baseContents = new PdfRef(writer.AddObject(new PdfStream(csD, cmdB)), 0);
                             if (hasAnn)
+                            {
                                 baseContents = AttachAnnotationOverlay(writer, rd, baseContents, pspec.Annotations, inL, yTop + inT, yBot - inB, outW);
+                                EnsureRgbTransparencyGroup(sp);
+                            }
                             sp.Set("Contents", baseContents);
 
                             int emittedId = writer.AddObject(sp);
@@ -3216,7 +3384,11 @@ namespace PdfSplitApp
                                             byte[] scb = Encoding.ASCII.GetBytes(scmd);
                                             var scd = new PdfDict(); scd.Set("Length", new PdfNum(scb.Length));
                                             PdfVal bc = new PdfRef(writer.AddObject(new PdfStream(scd, scb)), 0);
-                                            if (rHasAnn) bc = AttachAnnotationOverlay(writer, srd, bc, pspec.Annotations, inL, y0 + inT, y1 - inB, outW);
+                                            if (rHasAnn)
+                                            {
+                                                bc = AttachAnnotationOverlay(writer, srd, bc, pspec.Annotations, inL, y0 + inT, y1 - inB, outW);
+                                                EnsureRgbTransparencyGroup(sp);
+                                            }
                                             sp.Set("Contents", bc);
                                             int eid = writer.AddObject(sp);
                                             outPageIds.Add(eid);
@@ -3316,14 +3488,18 @@ namespace PdfSplitApp
                                     csDict.Set("Length", new PdfNum(cmdBytes.Length));
                                     PdfVal baseContents = new PdfRef(writer.AddObject(new PdfStream(csDict, cmdBytes)), 0);
                                     if (hasAnnPdf)
+                                    {
                                         baseContents = AttachAnnotationOverlay(writer, resDict, baseContents, pspec.Annotations, vx0, yTop + inT, vyBot, outW);
+                                        EnsureRgbTransparencyGroup(slicePage);
+                                    }
                                     slicePage.Set("Contents", baseContents);
 
                                     emittedId = writer.AddObject(slicePage);
                                 }
                                 else
                                 {
-                                    emittedId = writer.AddFallbackClippedPage(p, pagesRootId, outW, outH, matrixStr, extraRot);
+                                    emittedId = writer.AddFallbackClippedPage(p, pagesRootId, outW, outH, matrixStr, extraRot,
+                                        hasAnnPdf ? pspec.Annotations : null, vx0, yTop + inT, vyBot, outW);
                                 }
                                 outPageIds.Add(emittedId);
                                 emittedByKey[((long)pspec.GlobalPageIndex << 32) | (uint)i] = emittedId;
@@ -3399,6 +3575,44 @@ namespace PdfSplitApp
             }
 
             return outPageIds.Count;
+            }
+        }
+
+        private static void EnsureRgbTransparencyGroup(PdfDict pageDict)
+        {
+            if (pageDict == null) return;
+            var existing = pageDict.Get("Group") as PdfDict;
+            if (existing != null)
+            {
+                var cs = existing.Get("CS") as PdfName;
+                var s = existing.Get("S") as PdfName;
+                if (s != null && s.Name == "Transparency" && cs != null && cs.Name == "DeviceRGB")
+                    return;
+            }
+            var g = new PdfDict();
+            g.Set("Type", new PdfName("Group"));
+            g.Set("S", new PdfName("Transparency"));
+            g.Set("CS", new PdfName("DeviceRGB"));
+            pageDict.Set("Group", g);
+        }
+
+        internal static void ReplaceFileAtomically(string srcTempPath, string destPath)
+        {
+            if (File.Exists(destPath))
+            {
+                try
+                {
+                    File.Replace(srcTempPath, destPath, null, true);
+                    return;
+                }
+                catch
+                {
+                    File.Copy(srcTempPath, destPath, true);
+                    try { File.Delete(srcTempPath); } catch { }
+                    return;
+                }
+            }
+            File.Move(srcTempPath, destPath);
         }
 
         private static PdfVal AttachAnnotationOverlay(
@@ -3546,7 +3760,7 @@ namespace PdfSplitApp
             return a;
         }
 
-        private sealed class PdfObjectWriter
+        private sealed class PdfObjectWriter : IDisposable
         {
             private PdfDocumentReader _reader;
             private readonly List<PdfVal> _objects = new List<PdfVal>(); // index = objNum - 1
@@ -3558,6 +3772,11 @@ namespace PdfSplitApp
             public PdfCompressCustomOptions CustomCompressOpts = null;
             public Dictionary<int, PdfStream> StreamOverrides = null;
             public int CurrentDocId = 0;
+
+            public void Dispose()
+            {
+                _sha.Dispose();
+            }
 
             public PdfObjectWriter(PdfDocumentReader reader)
             {
@@ -3602,10 +3821,10 @@ namespace PdfSplitApp
 
             public PdfVal CloneValue(PdfVal v)
             {
-                return CloneValue(v, -1);
+                return CloneValue(v, -1, false);
             }
 
-            private PdfVal CloneValue(PdfVal v, int sourceObjId)
+            private PdfVal CloneValue(PdfVal v, int sourceObjId, bool isMaskStream)
             {
                 if (v == null) return PdfNull.Instance;
                 if (v is PdfRef)
@@ -3623,18 +3842,28 @@ namespace PdfSplitApp
                         PdfStream ov;
                         if (StreamOverrides.TryGetValue(oldId, out ov))
                         {
-                            var ovDict = (PdfDict)CloneValue(ov.Dict);
+                            var ovDict = (PdfDict)CloneValue(ov.Dict, -1, isMaskStream);
                             ovDict.Set("Length", new PdfNum(ov.RawData.Length));
                             SetObject(newId, new PdfStream(ovDict, ov.RawData));
                             return new PdfRef(newId, 0);
                         }
                     }
-                    if (CompressPreset != PdfCompressPreset.None && target is PdfStream)
+                    if (!isMaskStream && CompressPreset != PdfCompressPreset.None && target is PdfStream)
                     {
                         var origStm = (PdfStream)target;
-                        if (origStm.RawData.Length >= 512)
+                        // Only deduplicate streams whose dict + data both match identically (never merge Form XObjects with different /Resources or images with different /ColorSpace/Decode/Width/Height/BPC!)
+                        if (origStm.RawData.Length >= 512 && !origStm.Dict.ContainsKey("Resources") && !origStm.Dict.ContainsKey("SMask") && !origStm.Dict.ContainsKey("Mask") && !origStm.Dict.ContainsKey("ColorSpace") && !origStm.Dict.ContainsKey("DecodeParms"))
                         {
-                            string hk = Convert.ToBase64String(_sha.ComputeHash(origStm.RawData));
+                            string hk = CurrentDocId + ":" + origStm.Dict.Order.Count + ":" + Convert.ToBase64String(_sha.ComputeHash(origStm.RawData));
+                            var dHash = new StringBuilder();
+                            foreach (var dk in origStm.Dict.Order)
+                            {
+                                if (dk == "Length") continue;
+                                dHash.Append(dk).Append('=');
+                                AppendDictValueSignature(dHash, origStm.Dict.Get(dk));
+                                dHash.Append(';');
+                            }
+                            hk = hk + "|" + dHash.ToString();
                             int existingId;
                             if (_streamHashMap.TryGetValue(hk, out existingId))
                             {
@@ -3645,7 +3874,7 @@ namespace PdfSplitApp
                             _streamHashMap[hk] = newId;
                         }
                     }
-                    SetObject(newId, CloneValue(target, oldId));
+                    SetObject(newId, CloneValue(target, oldId, isMaskStream));
                     return new PdfRef(newId, 0);
                 }
                 if (v is PdfDict)
@@ -3656,7 +3885,8 @@ namespace PdfSplitApp
                     {
                         if (CompressPreset != PdfCompressPreset.None && (k == "Metadata" || k == "Thumb"))
                             continue;
-                        dst.Set(k, CloneValue(src.Get(k)));
+                        bool childMask = isMaskStream || k == "SMask" || k == "Mask" || k == "G";
+                        dst.Set(k, CloneValue(src.Get(k), -1, childMask));
                     }
                     return dst;
                 }
@@ -3665,13 +3895,13 @@ namespace PdfSplitApp
                     var src = (PdfArray)v;
                     var dst = new PdfArray();
                     foreach (var it in src.Items)
-                        dst.Items.Add(CloneValue(it));
+                        dst.Items.Add(CloneValue(it, -1, isMaskStream));
                     return dst;
                 }
                 if (v is PdfStream)
                 {
                     var src = (PdfStream)v;
-                    var dstDict = (PdfDict)CloneValue(src.Dict);
+                    var dstDict = (PdfDict)CloneValue(src.Dict, -1, isMaskStream);
                     byte[] data = src.RawData;
 
                     if (CompressPreset != PdfCompressPreset.None)
@@ -3692,8 +3922,8 @@ namespace PdfSplitApp
                                 dstDict.Set("Filter", new PdfName("FlateDecode"));
                             }
                         }
-                        // 2) Lossy image optimization for DCTDecode (JPEG), JPXDecode (JPEG 2000), AND FlateDecode RGB/Gray images!
-                        else if (isImage && isLossyPreset && data.Length > 8 * 1024 &&
+                        // 2) Lossy image optimization — NEVER touch /SMask, /Mask, or ExtGState /G soft-mask streams!
+                        else if (!isMaskStream && isImage && isLossyPreset && data.Length > 8 * 1024 &&
                                  (fltName == "DCTDecode" || fltName == "JPXDecode" || (fltName == "FlateDecode" && data.Length > 16 * 1024)) &&
                                  IsSafeOpaqueCompressibleImage(src.Dict, _reader, fltName))
                         {
@@ -3806,7 +4036,9 @@ namespace PdfSplitApp
                         {
                             foreach (var s in streams)
                             {
-                                byte[] dec = _reader.DecodeStream(s);
+                                byte[] dec;
+                                try { dec = _reader.DecodeStream(s); }
+                                catch { return -1; }
                                 joined.Write(dec, 0, dec.Length);
                                 joined.WriteByte((byte)'\n');
                             }
@@ -3835,7 +4067,31 @@ namespace PdfSplitApp
                 return AddObject(new PdfStream(fDict, rawBytes));
             }
 
-            public int AddFallbackClippedPage(PdfPageInfo p, int pagesRootId, double outW, double outH, string matrixStr, int extraRot = 0)
+            private static void AppendDictValueSignature(StringBuilder sb, PdfVal val)
+            {
+                if (val == null || val is PdfNull) { sb.Append("null"); return; }
+                if (val is PdfName) { sb.Append("N:").Append(((PdfName)val).Name); return; }
+                if (val is PdfNum) { sb.Append("I:").Append(((PdfNum)val).Raw); return; }
+                if (val is PdfBool) { sb.Append(((PdfBool)val).Value ? "B:1" : "B:0"); return; }
+                if (val is PdfString) { sb.Append("S:").Append(Convert.ToBase64String(((PdfString)val).Bytes ?? new byte[0])); return; }
+                if (val is PdfRef) { var r = (PdfRef)val; sb.Append("R:").Append(r.ObjNum).Append(',').Append(r.GenNum); return; }
+                if (val is PdfArray)
+                {
+                    var a = (PdfArray)val;
+                    sb.Append('[');
+                    for (int i = 0; i < a.Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        AppendDictValueSignature(sb, a[i]);
+                    }
+                    sb.Append(']');
+                    return;
+                }
+                sb.Append(val.GetType().Name);
+            }
+
+            public int AddFallbackClippedPage(PdfPageInfo p, int pagesRootId, double outW, double outH, string matrixStr, int extraRot = 0,
+                PageAnnotations ann = null, double sliceVx0 = 0, double sliceVyTop = 0, double sliceVyBot = 0, double sliceOutW = 0)
             {
                 var d = new PdfDict();
                 d.Set("Type", new PdfName("Page"));
@@ -3845,7 +4101,8 @@ namespace PdfSplitApp
                 d.Set("CropBox", mbox);
                 int normRot = NormalizeExtraRot(extraRot);
                 if (normRot != 0) d.Set("Rotate", new PdfNum(normRot));
-                if (p.InheritedResources != null) d.Set("Resources", CloneValue(p.InheritedResources));
+                PdfDict resDict = p.InheritedResources != null ? (PdfDict)CloneValue(p.InheritedResources) : new PdfDict();
+                d.Set("Resources", resDict);
                 if (p.Dict.ContainsKey("Group")) d.Set("Group", CloneValue(p.Dict.Get("Group")));
 
                 var contentArr = new PdfArray();
@@ -3871,6 +4128,50 @@ namespace PdfSplitApp
                 var postDict = new PdfDict();
                 postDict.Set("Length", new PdfNum(postBytes.Length));
                 contentArr.Items.Add(new PdfRef(AddObject(new PdfStream(postDict, postBytes)), 0));
+
+                if (ann != null && ann.HasAny)
+                {
+                    // Render annotation overlay inside its own isolated Form XObject so resource names never collide with page resources!
+                    var ovRes = new PdfDict();
+                    PdfVal ovRefVal = AttachAnnotationOverlay(this, ovRes, null, ann, sliceVx0, sliceVyTop, sliceVyBot, sliceOutW);
+                    var ovArr = ovRefVal as PdfArray;
+                    if (ovArr != null && ovArr.Count > 0)
+                    {
+                        var ovStmRef = ovArr[ovArr.Count - 1] as PdfRef;
+                        if (ovStmRef != null)
+                        {
+                            var ovStm = _objects[ovStmRef.ObjNum - 1] as PdfStream;
+                            if (ovStm != null)
+                            {
+                                ovStm.Dict.Set("Type", new PdfName("XObject"));
+                                ovStm.Dict.Set("Subtype", new PdfName("Form"));
+                                ovStm.Dict.Set("FormType", new PdfNum(1));
+                                ovStm.Dict.Set("BBox", MakeRect(0, 0, outW, outH));
+                                ovStm.Dict.Set("Resources", ovRes);
+
+                                var xoDict = (_reader.Resolve(resDict.Get("XObject")) as PdfDict);
+                                if (xoDict == null) xoDict = new PdfDict();
+                                else
+                                {
+                                    var copyXo = new PdfDict();
+                                    foreach (var k in xoDict.Order) copyXo.Set(k, xoDict.Get(k));
+                                    xoDict = copyXo;
+                                }
+                                string ovName = "MZH_OV0";
+                                int suffix = 0;
+                                while (xoDict.ContainsKey(ovName)) { suffix++; ovName = "MZH_OV" + suffix; }
+                                xoDict.Set(ovName, ovStmRef);
+                                resDict.Set("XObject", xoDict);
+
+                                byte[] doBytes = Encoding.ASCII.GetBytes("q\n/" + ovName + " Do\nQ\n");
+                                var doDict = new PdfDict();
+                                doDict.Set("Length", new PdfNum(doBytes.Length));
+                                contentArr.Items.Add(new PdfRef(AddObject(new PdfStream(doDict, doBytes)), 0));
+                                EnsureRgbTransparencyGroup(d);
+                            }
+                        }
+                    }
+                }
 
                 d.Set("Contents", contentArr);
                 return AddObject(d);

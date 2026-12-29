@@ -171,7 +171,13 @@ namespace PdfSplitApp
         private float _marginYIn = 0.14f;
         private int _previewRequestGen = 0;
         private readonly HashSet<string> _previewInFlight = new HashSet<string>();
+        private readonly HashSet<string> _previewFailed = new HashSet<string>();
         private readonly ToolTip _toolTip = new ToolTip();
+        private readonly Font _fontBase;
+        private readonly Font _fontHint;
+        private readonly Font _fontBold;
+        private readonly Font _fontDriverMode;
+        private readonly Font _fontPrintBtn;
 
         private List<int> _resolvedIndices = new List<int>();
         private int _previewPos = 0;
@@ -200,7 +206,12 @@ namespace PdfSplitApp
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(760, 520);
             BackColor = Color.FromArgb(240, 240, 240);
-            Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+            _fontBase = new Font("Segoe UI", 9f, FontStyle.Regular);
+            _fontHint = new Font("Segoe UI", 8f);
+            _fontBold = new Font("Segoe UI", 9f, FontStyle.Bold);
+            _fontDriverMode = new Font("Segoe UI", 8.0f, FontStyle.Bold);
+            _fontPrintBtn = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            Font = _fontBase;
 
             // --- TOP PRINTER ROW ---
             var lblPrinter = new Label { Text = "Printer:", Location = new Point(16, 17), AutoSize = true };
@@ -300,7 +311,7 @@ namespace PdfSplitApp
             {
                 Text = "e.g. 1-3, 5",
                 ForeColor = Color.FromArgb(100, 116, 139),
-                Font = new Font("Segoe UI", 8f),
+                Font = _fontHint,
                 Location = new Point(304, 78),
                 AutoSize = true
             };
@@ -336,7 +347,7 @@ namespace PdfSplitApp
 
             var sep2 = new Panel { Location = new Point(12, 138), Size = new Size(352, 1), BackColor = Color.FromArgb(215, 215, 215) };
 
-            var lblOrient = new Label { Text = "Orientation:", Location = new Point(14, 148), AutoSize = true, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+            var lblOrient = new Label { Text = "Orientation:", Location = new Point(14, 148), AutoSize = true, Font = _fontBold };
             _rbAutoOrient = new RadioButton { Text = "Auto portrait/landscape", Location = new Point(14, 170), AutoSize = true };
             _rbPortrait = new RadioButton { Text = "Portrait", Location = new Point(14, 195), AutoSize = true };
             _rbLandscape = new RadioButton { Text = "Landscape", Location = new Point(14, 220), AutoSize = true };
@@ -358,7 +369,7 @@ namespace PdfSplitApp
                 Location = new Point(628, 92),
                 Size = new Size(116, 18),
                 TextAlign = ContentAlignment.MiddleRight,
-                Font = new Font("Segoe UI", 8.0f, FontStyle.Bold),
+                Font = _fontDriverMode,
                 ForeColor = Color.FromArgb(21, 128, 61)
             };
             _lblPaperDims = new Label { Text = "8.27 × 11.69 Inches", Location = new Point(408, 114), AutoSize = true, ForeColor = Color.FromArgb(51, 65, 85) };
@@ -398,7 +409,7 @@ namespace PdfSplitApp
                 BackColor = Color.FromArgb(37, 99, 235),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Font = _fontPrintBtn,
                 Cursor = Cursors.Hand
             };
             _btnPrint.FlatAppearance.BorderSize = 0;
@@ -474,14 +485,32 @@ namespace PdfSplitApp
             FormClosed += (s, e) =>
             {
                 _previewRequestGen++;
-                foreach (var kv in _previewCache) kv.Value.Dispose();
-                _previewCache.Clear();
-                _toolTip.Dispose();
+                if (_previewBox != null) _previewBox.SetPreview(null, SizeF.Empty, 0f, 0f, false, 0, 0, 0f, 0f);
             };
 
             RebuildResolvedPages();
             RefreshDriverColorMode();
             UpdatePreview();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _previewRequestGen++;
+                if (_previewBox != null) _previewBox.SetPreview(null, SizeF.Empty, 0f, 0f, false, 0, 0, 0f, 0f);
+                foreach (var kv in _previewCache) { try { kv.Value.Dispose(); } catch { } }
+                _previewCache.Clear();
+                _previewFailed.Clear();
+                _previewInFlight.Clear();
+                _toolTip.Dispose();
+                if (_fontBase != null) _fontBase.Dispose();
+                if (_fontHint != null) _fontHint.Dispose();
+                if (_fontBold != null) _fontBold.Dispose();
+                if (_fontDriverMode != null) _fontDriverMode.Dispose();
+                if (_fontPrintBtn != null) _fontPrintBtn.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         private static bool DetectPrinterDriverMonochrome(string printerName, byte[] devModeBytes)
@@ -558,6 +587,7 @@ namespace PdfSplitApp
                     if (pSz.Kind == targetKind) { ps.DefaultPageSettings.PaperSize = pSz; break; }
                 }
                 var dp = ps.DefaultPageSettings;
+                dp.Landscape = false; // Normalize to portrait before reading hard margins
                 var pa = dp.PrintableArea; // in 1/100 in
                 var pb = dp.Bounds;        // in 1/100 in
                 if (pa.Width > 50f && pa.Height > 50f && pb.Width > 50 && pb.Height > 50)
@@ -584,14 +614,18 @@ namespace PdfSplitApp
 
             int selectIdx = -1;
             int defaultIdx = -1;
-            foreach (string name in PrinterSettings.InstalledPrinters)
+            try
             {
-                int idx = _cmbPrinter.Items.Add(name);
-                if (!string.IsNullOrEmpty(_settings.PrinterName) && string.Equals(name, _settings.PrinterName, StringComparison.OrdinalIgnoreCase))
-                    selectIdx = idx;
-                if (!string.IsNullOrEmpty(defaultPrinter) && string.Equals(name, defaultPrinter, StringComparison.OrdinalIgnoreCase))
-                    defaultIdx = idx;
+                foreach (string name in PrinterSettings.InstalledPrinters)
+                {
+                    int idx = _cmbPrinter.Items.Add(name);
+                    if (!string.IsNullOrEmpty(_settings.PrinterName) && string.Equals(name, _settings.PrinterName, StringComparison.OrdinalIgnoreCase))
+                        selectIdx = idx;
+                    if (!string.IsNullOrEmpty(defaultPrinter) && string.Equals(name, defaultPrinter, StringComparison.OrdinalIgnoreCase))
+                        defaultIdx = idx;
+                }
             }
+            catch { }
             if (selectIdx >= 0) _cmbPrinter.SelectedIndex = selectIdx;
             else if (defaultIdx >= 0) _cmbPrinter.SelectedIndex = defaultIdx;
             else if (_cmbPrinter.Items.Count > 0) _cmbPrinter.SelectedIndex = 0;
@@ -614,12 +648,20 @@ namespace PdfSplitApp
                 IntPtr pDevMode = Marshal.AllocHGlobal(size);
                 try
                 {
+                    bool hasInDm = false;
                     if (_devModeBytes != null && _devModeBytes.Length == size)
+                    {
                         Marshal.Copy(_devModeBytes, 0, pDevMode, size);
+                        hasInDm = true;
+                    }
                     else
-                        DocumentProperties(Handle, hPrinter, printerName, pDevMode, IntPtr.Zero, DM_OUT_BUFFER);
+                    {
+                        int outRc = DocumentProperties(Handle, hPrinter, printerName, pDevMode, IntPtr.Zero, DM_OUT_BUFFER);
+                        hasInDm = (outRc >= 0);
+                    }
 
-                    int rc = DocumentProperties(Handle, hPrinter, printerName, pDevMode, pDevMode, DM_IN_BUFFER | DM_IN_PROMPT | DM_OUT_BUFFER);
+                    int flags = (hasInDm ? DM_IN_BUFFER : 0) | DM_IN_PROMPT | DM_OUT_BUFFER;
+                    int rc = DocumentProperties(Handle, hPrinter, printerName, pDevMode, hasInDm ? pDevMode : IntPtr.Zero, flags);
                     if (rc == 1) // IDOK
                     {
                         _devModeBytes = new byte[size];
@@ -694,22 +736,26 @@ namespace PdfSplitApp
             else
             {
                 string raw = (_txtRange.Text ?? "").Trim();
-                var parts = raw.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s*-\s*", "-");
+                var parts = raw.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 var seen = new HashSet<int>();
                 foreach (string part in parts)
                 {
                     int dash = part.IndexOf('-');
                     if (dash > 0)
                     {
+                        if (part.IndexOf('-', dash + 1) >= 0) continue;
                         int a, b;
-                        if (int.TryParse(part.Substring(0, dash), out a) && int.TryParse(part.Substring(dash + 1), out b))
+                        if (int.TryParse(part.Substring(0, dash), out a) && int.TryParse(part.Substring(dash + 1), out b) && a > 0 && b > 0)
                         {
                             if (a > b) { int t = a; a = b; b = t; }
-                            for (int p = a; p <= b; p++)
-                                if (p >= 1 && p <= _items.Count && seen.Add(p - 1)) _resolvedIndices.Add(p - 1);
+                            int lo = Math.Max(1, a);
+                            int hi = Math.Min(_items.Count, b);
+                            for (int p = lo; p <= hi; p++)
+                                if (seen.Add(p - 1)) _resolvedIndices.Add(p - 1);
                         }
                     }
-                    else
+                    else if (dash < 0)
                     {
                         int p;
                         if (int.TryParse(part, out p) && p >= 1 && p <= _items.Count && seen.Add(p - 1))
@@ -841,7 +887,7 @@ namespace PdfSplitApp
             _previewBox.SetPreview(null, paperOutIn, drawWIn, drawHIn, previewGray, item.ExtraRotate, _cmbDarkness.SelectedIndex, mx, my);
             int gen = ++_previewRequestGen;
             string cacheKey = item.ThumbCacheKey;
-            if (!_previewInFlight.Add(cacheKey)) return;
+            if (_previewFailed.Contains(cacheKey) || !_previewInFlight.Add(cacheKey)) return;
 
             var captureItem = item;
             ThreadPool.QueueUserWorkItem(_ =>
@@ -866,6 +912,11 @@ namespace PdfSplitApp
                                 _previewCache[cacheKey] = rendered;
                             else
                                 rendered.Dispose();
+                        }
+                        else
+                        {
+                            _previewFailed.Add(cacheKey);
+                            return;
                         }
                         if (gen == _previewRequestGen || (_previewPos < _resolvedIndices.Count && _items[_resolvedIndices[_previewPos]].ThumbCacheKey == cacheKey))
                         {
@@ -1036,25 +1087,35 @@ namespace PdfSplitApp
                 Action<int> kickPrefetch = (nextIdx) =>
                 {
                     if (_cancelRequested || nextIdx >= totalJobs) return;
-                    prefetchDone = new System.Threading.ManualResetEvent(false);
+                    var ev = new System.Threading.ManualResetEvent(false);
+                    prefetchDone = ev;
                     int captureIdx = nextIdx;
-                    var ev = prefetchDone;
-                    ThreadPool.QueueUserWorkItem(__ =>
+                    bool queued = false;
+                    try
                     {
-                        try
+                        queued = ThreadPool.QueueUserWorkItem(__ =>
                         {
-                            if (!_cancelRequested)
+                            try
                             {
-                                prefetchedBuf = preparePage(captureIdx);
-                                prefetchedIdx = captureIdx;
+                                if (!_cancelRequested)
+                                {
+                                    prefetchedBuf = preparePage(captureIdx);
+                                    prefetchedIdx = captureIdx;
+                                }
                             }
-                        }
-                        catch { prefetchedBuf = null; prefetchedIdx = -1; }
-                        finally
-                        {
-                            try { ev.Set(); } catch (ObjectDisposedException) { }
-                        }
-                    });
+                            catch { prefetchedBuf = null; prefetchedIdx = -1; }
+                            finally
+                            {
+                                try { ev.Set(); } catch (ObjectDisposedException) { }
+                            }
+                        });
+                    }
+                    catch { queued = false; }
+                    if (!queued)
+                    {
+                        ev.Dispose();
+                        prefetchDone = null;
+                    }
                 };
 
                 try
@@ -1063,7 +1124,6 @@ namespace PdfSplitApp
                     {
                         pd.DocumentName = docTitle;
                         pd.PrinterSettings.PrinterName = printerName;
-                        pd.PrinterSettings.Copies = (short)Math.Min(short.MaxValue, copies);
                         pd.OriginAtMargins = false;
                         pd.PrintController = new StandardPrintController();
 
@@ -1078,6 +1138,7 @@ namespace PdfSplitApp
                             }
                             finally { Marshal.FreeHGlobal(pDm); }
                         }
+                        pd.PrinterSettings.Copies = (short)Math.Min(short.MaxValue, copies);
 
                         PaperKind targetKind = GetPaperKind(paperKey);
                         foreach (PaperSize ps in pd.PrinterSettings.PaperSizes)
@@ -1223,17 +1284,13 @@ namespace PdfSplitApp
                 }
                 finally
                 {
-                    bool prefetchFinished = true;
                     if (prefetchDone != null)
                     {
-                        try
-                        {
-                            prefetchFinished = prefetchDone.WaitOne(5000);
-                            if (prefetchFinished) prefetchDone.Dispose();
-                        }
-                        catch { prefetchFinished = false; }
+                        try { prefetchDone.WaitOne(); } catch { }
+                        try { prefetchDone.Dispose(); } catch { }
+                        prefetchDone = null;
                     }
-                    if (prefetchFinished && prefetchedBuf != null)
+                    if (prefetchedBuf != null)
                     {
                         try { prefetchedBuf.Dispose(); } catch { }
                         prefetchedBuf = null;
@@ -1358,6 +1415,7 @@ namespace PdfSplitApp
 
         private static void BuildPrintLuts(int darknessMode, out byte[] lut, out byte[] colorLut, out int neutralSatMax)
         {
+            darknessMode = Math.Max(0, Math.Min(2, darknessMode));
             lut = new byte[256];
             if (darknessMode == 0)
             {
@@ -1623,15 +1681,21 @@ namespace PdfSplitApp
 
             // Ensure 24bppRgb working copy
             Bitmap work = src;
+            bool createdWork = false;
             if (src.PixelFormat != PixelFormat.Format24bppRgb)
             {
                 work = new Bitmap(w, h, PixelFormat.Format24bppRgb);
-                using (var g = Graphics.FromImage(work))
+                createdWork = true;
+                try
                 {
-                    g.Clear(Color.White);
-                    g.CompositingMode = CompositingMode.SourceCopy;
-                    g.DrawImageUnscaled(src, 0, 0);
+                    using (var g = Graphics.FromImage(work))
+                    {
+                        g.Clear(Color.White);
+                        g.CompositingMode = CompositingMode.SourceCopy;
+                        g.DrawImageUnscaled(src, 0, 0);
+                    }
                 }
+                catch { work.Dispose(); throw; }
                 src.Dispose();
             }
 
@@ -1641,40 +1705,67 @@ namespace PdfSplitApp
 
             if (grayscale)
             {
-                // True 8-bit indexed grayscale bitmap -> 3x SMALLER spool file + pure Pigment Black (K) ink on HP Smart Tank!
                 var dst8 = new Bitmap(w, h, PixelFormat.Format8bppIndexed);
-                var pal = dst8.Palette;
-                for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
-                dst8.Palette = pal;
-
-                var rect = new Rectangle(0, 0, w, h);
-                var bdSrc = work.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                var bdDst = dst8.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
                 try
                 {
-                    int srcStride = bdSrc.Stride;
-                    int dstStride = bdDst.Stride;
-                    byte[] sAll = new byte[srcStride * h];
-                    byte[] dAll = new byte[dstStride * h];
-                    Marshal.Copy(bdSrc.Scan0, sAll, 0, sAll.Length);
-                    Parallel.For(0, h, y =>
+                    var pal = dst8.Palette;
+                    for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
+                    dst8.Palette = pal;
+
+                    var rect = new Rectangle(0, 0, w, h);
+                    BitmapData bdSrc = null;
+                    BitmapData bdDst = null;
+                    try
                     {
-                        int p = y * srcStride;
-                        int dp = y * dstStride;
-                        for (int x = 0; x < w; x++)
+                        bdSrc = work.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                        bdDst = dst8.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
+                        int srcStride = bdSrc.Stride;
+                        int dstStride = bdDst.Stride;
+                        if (srcStride > 0 && dstStride > 0)
                         {
-                            int lum = (sAll[p + 2] * 77 + sAll[p + 1] * 150 + sAll[p] * 29) >> 8;
-                            dAll[dp + x] = lut[lum];
-                            p += 3;
+                            byte[] sAll = new byte[srcStride * h];
+                            byte[] dAll = new byte[dstStride * h];
+                            Marshal.Copy(bdSrc.Scan0, sAll, 0, sAll.Length);
+                            Parallel.For(0, h, y =>
+                            {
+                                int p = y * srcStride;
+                                int dp = y * dstStride;
+                                for (int x = 0; x < w; x++)
+                                {
+                                    int lum = (sAll[p + 2] * 77 + sAll[p + 1] * 150 + sAll[p] * 29) >> 8;
+                                    dAll[dp + x] = lut[lum];
+                                    p += 3;
+                                }
+                            });
+                            Marshal.Copy(dAll, 0, bdDst.Scan0, dAll.Length);
                         }
-                    });
-                    Marshal.Copy(dAll, 0, bdDst.Scan0, dAll.Length);
+                        else
+                        {
+                            byte[] sRow = new byte[w * 3];
+                            byte[] dRow = new byte[w];
+                            for (int y = 0; y < h; y++)
+                            {
+                                IntPtr ps = new IntPtr(bdSrc.Scan0.ToInt64() + (long)y * srcStride);
+                                IntPtr pd = new IntPtr(bdDst.Scan0.ToInt64() + (long)y * dstStride);
+                                Marshal.Copy(ps, sRow, 0, sRow.Length);
+                                int p = 0;
+                                for (int x = 0; x < w; x++)
+                                {
+                                    int lum = (sRow[p + 2] * 77 + sRow[p + 1] * 150 + sRow[p] * 29) >> 8;
+                                    dRow[x] = lut[lum];
+                                    p += 3;
+                                }
+                                Marshal.Copy(dRow, 0, pd, dRow.Length);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (bdSrc != null) { try { work.UnlockBits(bdSrc); } catch { } }
+                        if (bdDst != null) { try { dst8.UnlockBits(bdDst); } catch { } }
+                    }
                 }
-                finally
-                {
-                    work.UnlockBits(bdSrc);
-                    dst8.UnlockBits(bdDst);
-                }
+                catch { dst8.Dispose(); if (createdWork) work.Dispose(); throw; }
                 work.Dispose();
                 return dst8;
             }
@@ -1685,45 +1776,84 @@ namespace PdfSplitApp
             }
 
             var rectC = new Rectangle(0, 0, w, h);
-            var bd = work.LockBits(rectC, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+            BitmapData bd = null;
             try
             {
+                bd = work.LockBits(rectC, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
                 int stride = bd.Stride;
                 int rowLen = w * 3;
-                byte[] all = new byte[stride * h];
-                Marshal.Copy(bd.Scan0, all, 0, all.Length);
-                Parallel.For(0, h, y =>
+                if (stride > 0)
                 {
-                    int baseOff = y * stride;
-                    int endOff = baseOff + rowLen;
-                    for (int p = baseOff; p < endOff; p += 3)
+                    byte[] all = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, all, 0, all.Length);
+                    Parallel.For(0, h, y =>
                     {
-                        byte b = all[p];
-                        byte g = all[p + 1];
-                        byte r = all[p + 2];
-                        int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                        int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                        int sat = maxC - minC;
-                        int lum = (r * 77 + g * 150 + b * 29) >> 8;
+                        int baseOff = y * stride;
+                        int endOff = baseOff + rowLen;
+                        for (int p = baseOff; p < endOff; p += 3)
+                        {
+                            byte b = all[p];
+                            byte g = all[p + 1];
+                            byte r = all[p + 2];
+                            int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            int sat = maxC - minC;
+                            int lum = (r * 77 + g * 150 + b * 29) >> 8;
 
-                        if (sat <= neutralSatMax)
-                        {
-                            byte v = lut[lum];
-                            all[p] = v; all[p + 1] = v; all[p + 2] = v;
+                            if (sat <= neutralSatMax)
+                            {
+                                byte v = lut[lum];
+                                all[p] = v; all[p + 1] = v; all[p + 2] = v;
+                            }
+                            else if (lum >= 242 && sat <= 40)
+                            {
+                                all[p] = 255; all[p + 1] = 255; all[p + 2] = 255;
+                            }
+                            else
+                            {
+                                all[p] = colorLut[b]; all[p + 1] = colorLut[g]; all[p + 2] = colorLut[r];
+                            }
                         }
-                        else if (lum >= 242 && sat <= 40)
+                    });
+                    Marshal.Copy(all, 0, bd.Scan0, all.Length);
+                }
+                else
+                {
+                    byte[] row = new byte[rowLen];
+                    for (int y = 0; y < h; y++)
+                    {
+                        IntPtr pr = new IntPtr(bd.Scan0.ToInt64() + (long)y * stride);
+                        Marshal.Copy(pr, row, 0, rowLen);
+                        for (int p = 0; p < rowLen; p += 3)
                         {
-                            all[p] = 255; all[p + 1] = 255; all[p + 2] = 255;
+                            byte b = row[p];
+                            byte g = row[p + 1];
+                            byte r = row[p + 2];
+                            int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            int sat = maxC - minC;
+                            int lum = (r * 77 + g * 150 + b * 29) >> 8;
+
+                            if (sat <= neutralSatMax)
+                            {
+                                byte v = lut[lum];
+                                row[p] = v; row[p + 1] = v; row[p + 2] = v;
+                            }
+                            else if (lum >= 242 && sat <= 40)
+                            {
+                                row[p] = 255; row[p + 1] = 255; row[p + 2] = 255;
+                            }
+                            else
+                            {
+                                row[p] = colorLut[b]; row[p + 1] = colorLut[g]; row[p + 2] = colorLut[r];
+                            }
                         }
-                        else
-                        {
-                            all[p] = colorLut[b]; all[p + 1] = colorLut[g]; all[p + 2] = colorLut[r];
-                        }
+                        Marshal.Copy(row, 0, pr, rowLen);
                     }
-                });
-                Marshal.Copy(all, 0, bd.Scan0, all.Length);
+                }
             }
-            finally { work.UnlockBits(bd); }
+            catch { if (bd != null) { try { work.UnlockBits(bd); } catch { } } if (createdWork) work.Dispose(); throw; }
+            if (bd != null) work.UnlockBits(bd);
             return work;
         }
 
@@ -1778,42 +1908,51 @@ namespace PdfSplitApp
 
             PixelFormat fmt = IsGrayscale ? PixelFormat.Format8bppIndexed : PixelFormat.Format24bppRgb;
             var bmp = new Bitmap(Width, Height, fmt);
-            if (IsGrayscale)
-            {
-                var pal = bmp.Palette;
-                for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
-                bmp.Palette = pal;
-            }
-            int rowBytes = IsGrayscale ? Width : (Width * 3);
-            int srcStride = (rowBytes + 3) & ~3;
-            var bd = bmp.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, fmt);
             try
             {
-                int dstStride = bd.Stride;
-                int h = Height;
-                if (dstStride > 0)
+                if (IsGrayscale)
                 {
-                    byte[] outAll = new byte[dstStride * h];
-                    Parallel.For(0, h, y =>
-                    {
-                        Buffer.BlockCopy(DibBits, (h - 1 - y) * srcStride, outAll, y * dstStride, rowBytes);
-                    });
-                    Marshal.Copy(outAll, 0, bd.Scan0, outAll.Length);
+                    var pal = bmp.Palette;
+                    for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(255, i, i, i);
+                    bmp.Palette = pal;
                 }
-                else
+                int rowBytes = IsGrayscale ? Width : (Width * 3);
+                int srcStride = (rowBytes + 3) & ~3;
+                BitmapData bd = null;
+                try
                 {
-                    for (int y = 0; y < h; y++)
+                    bd = bmp.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, fmt);
+                    int dstStride = bd.Stride;
+                    int h = Height;
+                    if (dstStride > 0)
                     {
-                        IntPtr pd = new IntPtr(bd.Scan0.ToInt64() + (long)y * dstStride);
-                        Marshal.Copy(DibBits, (h - 1 - y) * srcStride, pd, rowBytes);
+                        byte[] outAll = new byte[dstStride * h];
+                        Parallel.For(0, h, y =>
+                        {
+                            Buffer.BlockCopy(DibBits, (h - 1 - y) * srcStride, outAll, y * dstStride, rowBytes);
+                        });
+                        Marshal.Copy(outAll, 0, bd.Scan0, outAll.Length);
+                    }
+                    else
+                    {
+                        for (int y = 0; y < h; y++)
+                        {
+                            IntPtr pd = new IntPtr(bd.Scan0.ToInt64() + (long)y * dstStride);
+                            Marshal.Copy(DibBits, (h - 1 - y) * srcStride, pd, rowBytes);
+                        }
                     }
                 }
+                finally { if (bd != null) { try { bmp.UnlockBits(bd); } catch { } } }
+                bmp.SetResolution(Math.Max(72f, Width / Math.Max(0.1f, UnrotWIn)),
+                                  Math.Max(72f, Height / Math.Max(0.1f, UnrotHIn)));
+                FallbackBitmap = bmp;
+                return bmp;
             }
-            finally { bmp.UnlockBits(bd); }
-            bmp.SetResolution(Math.Max(72f, Width / Math.Max(0.1f, UnrotWIn)),
-                              Math.Max(72f, Height / Math.Max(0.1f, UnrotHIn)));
-            FallbackBitmap = bmp;
-            return bmp;
+            catch
+            {
+                try { bmp.Dispose(); } catch { }
+                throw;
+            }
         }
 
         public void Dispose()

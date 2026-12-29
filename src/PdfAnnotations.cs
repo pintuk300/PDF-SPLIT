@@ -294,7 +294,9 @@ namespace PdfSplitApp
         public Font CreateFont(float scalePtsToPx)
         {
             float safeScale = (float.IsNaN(scalePtsToPx) || float.IsInfinity(scalePtsToPx) || scalePtsToPx <= 0f) ? 1.0f : scalePtsToPx;
-            float emPx = Math.Max(4f, Math.Min(400f, FontSizePts * safeScale));
+            float baseSize = (float.IsNaN(FontSizePts) || float.IsInfinity(FontSizePts)) ? 12f : FontSizePts;
+            float maxEm = Math.Max(400f, 400f * safeScale);
+            float emPx = Math.Max(4f, Math.Min(maxEm, baseSize * safeScale));
             string fam = string.IsNullOrWhiteSpace(FontFamily) ? "Arial" : FontFamily;
             FontStyle style = GetFontStyle();
             FontStyle safeStyle = style;
@@ -408,7 +410,7 @@ namespace PdfSplitApp
         }
     }
 
-    public sealed class ImageAnnotation
+    public sealed class ImageAnnotation : IDisposable
     {
         public float XPts;
         public float YPts;
@@ -423,6 +425,7 @@ namespace PdfSplitApp
         public Color SourceBgColor = Color.White;
         public Color TargetBgColor = Color.White;
         public float Opacity = 1.0f;     // 0.1..1.0
+        public float RotationDeg = 0f;   // smooth free rotation (-180..+180 deg, CW in UI space)
 
         // Signature-only dynamic ink styling (never modifies background color!)
         public bool IsSignature;
@@ -432,6 +435,7 @@ namespace PdfSplitApp
         public int InkThickness;         // -2 (Thin/Patla) .. +4 (Thick/Mota)
 
         private Bitmap _cachedBmp;
+        private Bitmap _cachedRawRef;
         private string _cacheKey;
 
         public ImageAnnotation Clone()
@@ -462,6 +466,7 @@ namespace PdfSplitApp
                 SourceBgColor = SourceBgColor,
                 TargetBgColor = TargetBgColor,
                 Opacity = Opacity,
+                RotationDeg = RotationDeg,
                 IsSignature = IsSignature,
                 RecolorInk = RecolorInk,
                 InkColor = InkColor,
@@ -477,7 +482,38 @@ namespace PdfSplitApp
                 try { _cachedBmp.Dispose(); } catch { }
                 _cachedBmp = null;
             }
+            _cachedRawRef = null;
             _cacheKey = null;
+        }
+
+        public void Dispose()
+        {
+            InvalidateCache();
+            if (RawBitmap != null)
+            {
+                try { RawBitmap.Dispose(); } catch { }
+                RawBitmap = null;
+            }
+        }
+
+        public static float NormalizeAngleDeg(float deg)
+        {
+            if (float.IsNaN(deg) || float.IsInfinity(deg)) return 0f;
+            float a = deg % 360f;
+            if (a > 180f) a -= 360f;
+            if (a <= -180f) a += 360f;
+            return a;
+        }
+
+        public static void RotatePoint(float px, float py, float cx, float cy, float deg, out float ox, out float oy)
+        {
+            double rad = deg * (Math.PI / 180.0);
+            float cos = (float)Math.Cos(rad);
+            float sin = (float)Math.Sin(rad);
+            float dx = px - cx;
+            float dy = py - cy;
+            ox = cx + dx * cos - dy * sin;
+            oy = cy + dx * sin + dy * cos;
         }
 
         public RectangleF GetBoundsPts()
@@ -487,33 +523,103 @@ namespace PdfSplitApp
             return new RectangleF(x, y, Math.Max(1f, Math.Abs(WidthPts)), Math.Max(1f, Math.Abs(HeightPts)));
         }
 
+        public PointF GetCenterPts()
+        {
+            var b = GetBoundsPts();
+            return new PointF(b.X + b.Width * 0.5f, b.Y + b.Height * 0.5f);
+        }
+
+        public PointF[] GetRotatedCornersPts()
+        {
+            var b = GetBoundsPts();
+            var c = new PointF(b.X + b.Width * 0.5f, b.Y + b.Height * 0.5f);
+            var pts = new PointF[4];
+            float deg = NormalizeAngleDeg(RotationDeg);
+            if (Math.Abs(deg) < 0.01f)
+            {
+                pts[0] = new PointF(b.Left, b.Top);
+                pts[1] = new PointF(b.Right, b.Top);
+                pts[2] = new PointF(b.Right, b.Bottom);
+                pts[3] = new PointF(b.Left, b.Bottom);
+                return pts;
+            }
+            float ox, oy;
+            RotatePoint(b.Left, b.Top, c.X, c.Y, deg, out ox, out oy); pts[0] = new PointF(ox, oy);
+            RotatePoint(b.Right, b.Top, c.X, c.Y, deg, out ox, out oy); pts[1] = new PointF(ox, oy);
+            RotatePoint(b.Right, b.Bottom, c.X, c.Y, deg, out ox, out oy); pts[2] = new PointF(ox, oy);
+            RotatePoint(b.Left, b.Bottom, c.X, c.Y, deg, out ox, out oy); pts[3] = new PointF(ox, oy);
+            return pts;
+        }
+
+        public RectangleF GetRotatedAabbPts()
+        {
+            float deg = NormalizeAngleDeg(RotationDeg);
+            if (Math.Abs(deg) < 0.01f) return GetBoundsPts();
+            var pts = GetRotatedCornersPts();
+            float minX = pts[0].X, maxX = pts[0].X, minY = pts[0].Y, maxY = pts[0].Y;
+            for (int i = 1; i < 4; i++)
+            {
+                if (pts[i].X < minX) minX = pts[i].X;
+                if (pts[i].X > maxX) maxX = pts[i].X;
+                if (pts[i].Y < minY) minY = pts[i].Y;
+                if (pts[i].Y > maxY) maxY = pts[i].Y;
+            }
+            return new RectangleF(minX, minY, Math.Max(1f, maxX - minX), Math.Max(1f, maxY - minY));
+        }
+
         public bool HitTest(float xPts, float yPts)
         {
-            return GetBoundsPts().Contains(xPts, yPts);
+            return HitTestExpanded(xPts, yPts, 0f);
+        }
+
+        public bool HitTestExpanded(float xPts, float yPts, float padPts)
+        {
+            var b = GetBoundsPts();
+            if (padPts != 0f) b.Inflate(padPts, padPts);
+            float deg = NormalizeAngleDeg(RotationDeg);
+            if (Math.Abs(deg) < 0.01f) return b.Contains(xPts, yPts);
+            var c = new PointF(b.X + b.Width * 0.5f, b.Y + b.Height * 0.5f);
+            float lx, ly;
+            RotatePoint(xPts, yPts, c.X, c.Y, -deg, out lx, out ly);
+            return b.Contains(lx, ly);
         }
 
         public Bitmap GetRenderedBitmap()
         {
             if (RawBitmap == null) return null;
+            int polyHash = 0;
+            if (NormClipPolygon != null && NormClipPolygon.Length > 0)
+            {
+                unchecked
+                {
+                    polyHash = NormClipPolygon.Length * 397;
+                    for (int i = 0; i < NormClipPolygon.Length; i++)
+                    {
+                        polyHash = (polyHash * 31) ^ (int)Math.Round(NormClipPolygon[i].X * 10000f);
+                        polyHash = (polyHash * 31) ^ (int)Math.Round(NormClipPolygon[i].Y * 10000f);
+                    }
+                }
+            }
             string key = string.Format(CultureInfo.InvariantCulture,
-                "{0}|{1}|{2}|{3:X6}|{4:X6}|{5:0.00}|{6}|{7}|{8}|{9}|{10:X6}|{11}|{12}",
+                "{0}|{1}|{2}|{3:X6}|{4:X6}|{5:0.00}|{6}|{7:X8}|{8}|{9}|{10:X6}|{11}|{12}",
                 (int)BlendMode, BlendTolerance, FeatherPx,
                 SourceBgColor.ToArgb() & 0xFFFFFF,
                 TargetBgColor.ToArgb() & 0xFFFFFF,
                 Opacity,
                 IsEllipse ? 1 : 0,
-                NormClipPolygon != null ? NormClipPolygon.Length : 0,
+                polyHash,
                 IsSignature ? 1 : 0,
                 RecolorInk ? 1 : 0,
                 InkColor.ToArgb() & 0xFFFFFF,
                 InkDarkness,
                 InkThickness);
 
-            if (_cachedBmp != null && string.Equals(_cacheKey, key, StringComparison.Ordinal))
+            if (_cachedBmp != null && ReferenceEquals(_cachedRawRef, RawBitmap) && string.Equals(_cacheKey, key, StringComparison.Ordinal))
                 return _cachedBmp;
 
             InvalidateCache();
             _cachedBmp = BuildProcessedBitmap();
+            _cachedRawRef = RawBitmap;
             _cacheKey = key;
             return _cachedBmp;
         }
@@ -523,6 +629,8 @@ namespace PdfSplitApp
             int w = Math.Max(1, RawBitmap.Width);
             int h = Math.Max(1, RawBitmap.Height);
             var dst = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            try
+            {
             using (var g = Graphics.FromImage(dst))
             {
                 g.Clear(Color.Transparent);
@@ -571,9 +679,9 @@ namespace PdfSplitApp
             float tg = TargetBgColor.G;
             float tb = TargetBgColor.B;
             float tol = Math.Max(0f, Math.Min(80f, BlendTolerance));
-            // For signatures with ink effects, ensure background paper is knocked out cleanly even if BlendMode was Normal!
+            // For signatures with ink effects, ensure background paper is knocked out cleanly even if BlendMode was Normal or tol == 0!
             bool sigAutoKnock = hasSigEffect && BlendMode == ImageBlendMode.Normal;
-            if (sigAutoKnock && tol < 18f) tol = 24f;
+            if ((sigAutoKnock || (hasSigEffect && RecolorInk)) && tol < 18f) tol = 24f;
             // Scale tolerance perceptually (0..60 maps nicely to RGB distance 0..160)
             float tolHigh = tol * 2.55f;
             float tolLow = tolHigh * 0.45f;
@@ -660,6 +768,12 @@ namespace PdfSplitApp
                 ApplyEdgeFeather(dst, FeatherPx);
             }
             return dst;
+            }
+            catch
+            {
+                try { dst.Dispose(); } catch { }
+                throw;
+            }
         }
 
         private static void ApplySignatureInkEffects(Bitmap bmp, bool recolorInk, Color inkColor, int inkDarkness, int inkThickness, float opMul)
@@ -964,7 +1078,7 @@ namespace PdfSplitApp
             Texts.Clear();
             Symbols.Clear();
             Whiteouts.Clear();
-            for (int i = 0; i < Images.Count; i++) Images[i].InvalidateCache();
+            for (int i = 0; i < Images.Count; i++) Images[i].Dispose();
             Images.Clear();
             FlattenRedacted = false;
         }
@@ -1024,9 +1138,10 @@ namespace PdfSplitApp
             }
         }
 
-        public static Font GetCachedFont(string family, float emPx, FontStyle style)
+        internal static Font GetCachedFont(string family, float emPx, FontStyle style)
         {
-            float qEm = (float)Math.Round(Math.Max(4f, Math.Min(400f, emPx)) * 2f) * 0.5f;
+            float safeEm = (float.IsNaN(emPx) || float.IsInfinity(emPx)) ? 12f : emPx;
+            float qEm = (float)Math.Round(Math.Max(4f, Math.Min(400f, safeEm)) * 2f) * 0.5f;
             string fam = string.IsNullOrWhiteSpace(family) ? "Arial" : family;
             string key = fam + "|" + qEm.ToString("0.0", CultureInfo.InvariantCulture) + "|" + (int)style;
             lock (_fontCacheLock)
@@ -1097,8 +1212,8 @@ namespace PdfSplitApp
                         using (var pen = new Pen(Color.White, strokePx))
                         {
                             pen.LineJoin = LineJoin.Round;
-                            pen.StartCap = LineCap.Round;
-                            pen.EndCap = LineCap.Round;
+                            pen.StartCap = LineCap.Square;
+                            pen.EndCap = LineCap.Square;
                             if (st.Points.Count == 2)
                             {
                                 float x0 = (float)(screenOriginX + (st.Points[0].X - originXPts) * scaleX);
@@ -1132,10 +1247,12 @@ namespace PdfSplitApp
                 float sb = st.Color.B;
 
                 var rect = new Rectangle(0, 0, w, h);
-                var bdDst = dstBmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
-                var bdMask = maskBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                BitmapData bdDst = null;
+                BitmapData bdMask = null;
                 try
                 {
+                    bdDst = dstBmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+                    bdMask = maskBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
                     int rowBytes = w * 4;
                     byte[] dstRow = new byte[rowBytes];
                     byte[] maskRow = new byte[rowBytes];
@@ -1150,9 +1267,7 @@ namespace PdfSplitApp
                         {
                             byte ma = maskRow[x + 3];
                             if (ma == 0) continue;
-                            // Combined coverage alpha (anti-aliased edge * user opacity)
                             float a = (ma / 255f) * op;
-                            // Effective multiply factor = lerp(1.0, color/255, a)
                             float mB = 1f - a * (1f - sb / 255f);
                             float mG = 1f - a * (1f - sg / 255f);
                             float mR = 1f - a * (1f - sr / 255f);
@@ -1166,8 +1281,8 @@ namespace PdfSplitApp
                 }
                 finally
                 {
-                    dstBmp.UnlockBits(bdDst);
-                    maskBmp.UnlockBits(bdMask);
+                    if (bdDst != null) { try { dstBmp.UnlockBits(bdDst); } catch { } }
+                    if (bdMask != null) { try { maskBmp.UnlockBits(bdMask); } catch { } }
                 }
             }
         }
@@ -1188,7 +1303,9 @@ namespace PdfSplitApp
             var sumG = new Dictionary<int, long>();
             var sumB = new Dictionary<int, long>();
 
-            int totalPixels = bounds.Width * bounds.Height;
+            long totalPixels = hasExclude
+                ? Math.Max(1L, (long)bounds.Width * bounds.Height - (long)Math.Max(0, Math.Min(bounds.Right, excludeInner.Right) - Math.Max(bounds.Left, excludeInner.Left)) * Math.Max(0, Math.Min(bounds.Bottom, excludeInner.Bottom) - Math.Max(bounds.Top, excludeInner.Top)))
+                : Math.Max(1L, (long)bounds.Width * bounds.Height);
             int step = Math.Max(1, (int)Math.Sqrt(totalPixels / 640.0));
 
             BitmapData bd = null;
@@ -1200,41 +1317,60 @@ namespace PdfSplitApp
                 byte[] row = new byte[rowLen];
                 int sampled = 0;
 
-                for (int y = 0; y < bounds.Height; y += step)
+                if (hasExclude)
                 {
-                    int absY = bounds.Top + y;
-                    IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * stride);
-                    Marshal.Copy(ptr, row, 0, rowLen);
-                    for (int x = 0; x < bounds.Width; x += step)
+                    int exL = Math.Max(0, excludeInner.Left - bounds.Left);
+                    int exR = Math.Min(bounds.Width, excludeInner.Right - bounds.Left);
+                    int exT = Math.Max(0, excludeInner.Top - bounds.Top);
+                    int exB = Math.Min(bounds.Height, excludeInner.Bottom - bounds.Top);
+                    int bandStep = Math.Max(1, step);
+                    for (int y = 0; y < bounds.Height; y++)
                     {
-                        int absX = bounds.Left + x;
-                        if (hasExclude && excludeInner.Contains(absX, absY)) continue;
-
-                        int p = x * 4;
-                        byte b = row[p];
-                        byte g = row[p + 1];
-                        byte r = row[p + 2];
-                        byte a = row[p + 3];
-                        if (a < 200) continue;
-
-                        // Quantize to 8-level RGB steps so subtle scan grain clusters together cleanly
-                        int key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-                        int c;
-                        if (counts.TryGetValue(key, out c))
+                        bool inTopOrBot = (y < exT || y >= exB);
+                        if (!inTopOrBot && (y % bandStep) != 0 && y != bounds.Height - 1) continue;
+                        if (inTopOrBot && (y % Math.Max(1, bandStep / 2)) != 0 && y != 0 && y != bounds.Height - 1) continue;
+                        IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * stride);
+                        Marshal.Copy(ptr, row, 0, rowLen);
+                        int xStep = inTopOrBot ? Math.Max(1, bandStep) : 1;
+                        for (int x = 0; x < bounds.Width; x += xStep)
                         {
-                            counts[key] = c + 1;
-                            sumR[key] += r;
-                            sumG[key] += g;
-                            sumB[key] += b;
+                            if (!inTopOrBot && x >= exL && x < exR) { x = exR - 1; continue; }
+                            if (!inTopOrBot && (x % Math.Max(1, bandStep / 2)) != 0 && x != 0 && x != exL - 1 && x != exR && x != bounds.Width - 1) continue;
+                            int p = x * 4;
+                            byte b = row[p];
+                            byte g = row[p + 1];
+                            byte r = row[p + 2];
+                            byte a = row[p + 3];
+                            if (a < 200) continue;
+                            int key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                            int c;
+                            if (counts.TryGetValue(key, out c)) { counts[key] = c + 1; sumR[key] += r; sumG[key] += g; sumB[key] += b; }
+                            else { counts[key] = 1; sumR[key] = r; sumG[key] = g; sumB[key] = b; }
+                            sampled++;
                         }
-                        else
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < bounds.Height; y += step)
+                    {
+                        IntPtr ptr = new IntPtr(bd.Scan0.ToInt64() + (long)y * stride);
+                        Marshal.Copy(ptr, row, 0, rowLen);
+                        for (int x = 0; x < bounds.Width; x += step)
                         {
-                            counts[key] = 1;
-                            sumR[key] = r;
-                            sumG[key] = g;
-                            sumB[key] = b;
+                            int p = x * 4;
+                            byte b = row[p];
+                            byte g = row[p + 1];
+                            byte r = row[p + 2];
+                            byte a = row[p + 3];
+                            if (a < 200) continue;
+
+                            int key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                            int c;
+                            if (counts.TryGetValue(key, out c)) { counts[key] = c + 1; sumR[key] += r; sumG[key] += g; sumB[key] += b; }
+                            else { counts[key] = 1; sumR[key] = r; sumG[key] = g; sumB[key] = b; }
+                            sampled++;
                         }
-                        sampled++;
                     }
                 }
 
@@ -1300,17 +1436,19 @@ namespace PdfSplitApp
             {
                 for (int x = 0; x < bmp.Width; x += stepX)
                 {
-                    total += 2;
-                    if (ColorClose(bmp.GetPixel(x, 0), dom, 38)) match++;
-                    if (ColorClose(bmp.GetPixel(x, bmp.Height - 1), dom, 38)) match++;
+                    Color cTop = bmp.GetPixel(x, 0);
+                    if (cTop.A >= 30) { total++; if (ColorClose(cTop, dom, 38)) match++; }
+                    Color cBot = bmp.GetPixel(x, bmp.Height - 1);
+                    if (cBot.A >= 30) { total++; if (ColorClose(cBot, dom, 38)) match++; }
                 }
                 for (int y = 0; y < bmp.Height; y += stepY)
                 {
-                    total += 2;
-                    if (ColorClose(bmp.GetPixel(0, y), dom, 38)) match++;
-                    if (ColorClose(bmp.GetPixel(bmp.Width - 1, y), dom, 38)) match++;
+                    Color cL = bmp.GetPixel(0, y);
+                    if (cL.A >= 30) { total++; if (ColorClose(cL, dom, 38)) match++; }
+                    Color cR = bmp.GetPixel(bmp.Width - 1, y);
+                    if (cR.A >= 30) { total++; if (ColorClose(cR, dom, 38)) match++; }
                 }
-                isUniformBg = (total > 0 && (match / (double)total) >= 0.62);
+                isUniformBg = (total == 0) || ((match / (double)total) >= 0.62);
             }
             catch { isUniformBg = true; }
             return dom;
@@ -1399,7 +1537,22 @@ namespace PdfSplitApp
                 float w = (float)(b.Width * scaleX);
                 float h = (float)(b.Height * scaleY);
                 if (w < 1f || h < 1f) continue;
-                g.DrawImage(bmp, new RectangleF(x, y, w, h));
+                float rotDeg = ImageAnnotation.NormalizeAngleDeg(im.RotationDeg);
+                if (Math.Abs(rotDeg) < 0.01f)
+                {
+                    g.DrawImage(bmp, new RectangleF(x, y, w, h));
+                }
+                else
+                {
+                    float cx = x + w * 0.5f;
+                    float cy = y + h * 0.5f;
+                    var gs = g.Save();
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TranslateTransform(cx, cy);
+                    g.RotateTransform(rotDeg);
+                    g.DrawImage(bmp, new RectangleF(-w * 0.5f, -h * 0.5f, w, h));
+                    g.Restore(gs);
+                }
             }
             g.InterpolationMode = oldInterp;
             g.CompositingMode = oldComp;
@@ -1751,8 +1904,9 @@ namespace PdfSplitApp
             {
                 var bPts = im.GetBoundsPts();
                 if (bPts.Width < 0.5f || bPts.Height < 0.5f) continue;
-                if (bPts.Right < sliceVx0 - 2 || bPts.Left > sliceVx0 + sliceOutW + 2 ||
-                    bPts.Bottom < sliceVyTop - 2 || bPts.Top > sliceVyBot + 2)
+                var aabb = im.GetRotatedAabbPts();
+                if (aabb.Right < sliceVx0 - 2 || aabb.Left > sliceVx0 + sliceOutW + 2 ||
+                    aabb.Bottom < sliceVyTop - 2 || aabb.Top > sliceVyBot + 2)
                     continue;
                 Bitmap rBmp = im.GetRenderedBitmap();
                 if (rBmp == null) continue;
@@ -1767,11 +1921,32 @@ namespace PdfSplitApp
                     RgbZlib = rgbZ,
                     AlphaZlib = alphaZ
                 });
-                double xOut = bPts.X - sliceVx0;
-                double yOut = sliceVyBot - (bPts.Y + bPts.Height);
-                sb.AppendFormat(CultureInfo.InvariantCulture,
-                    "q\n{0:0.###} 0 0 {1:0.###} {2:0.###} {3:0.###} cm\n/{4} Do\nQ\n",
-                    bPts.Width, bPts.Height, xOut, yOut, imName);
+                float rotDeg = ImageAnnotation.NormalizeAngleDeg(im.RotationDeg);
+                if (Math.Abs(rotDeg) < 0.01f)
+                {
+                    double xOut = bPts.X - sliceVx0;
+                    double yOut = sliceVyBot - (bPts.Y + bPts.Height);
+                    sb.AppendFormat(CultureInfo.InvariantCulture,
+                        "q\n{0:0.###} 0 0 {1:0.###} {2:0.###} {3:0.###} cm\n/{4} Do\nQ\n",
+                        bPts.Width, bPts.Height, xOut, yOut, imName);
+                }
+                else
+                {
+                    double rad = -rotDeg * (Math.PI / 180.0);
+                    double cos = Math.Cos(rad);
+                    double sin = Math.Sin(rad);
+                    double cxOut = (bPts.X + bPts.Width * 0.5) - sliceVx0;
+                    double cyOut = sliceVyBot - (bPts.Y + bPts.Height * 0.5);
+                    double mA = bPts.Width * cos;
+                    double mB = bPts.Width * sin;
+                    double mC = -bPts.Height * sin;
+                    double mD = bPts.Height * cos;
+                    double mE = cxOut - 0.5 * (mA + mC);
+                    double mF = cyOut - 0.5 * (mB + mD);
+                    sb.AppendFormat(CultureInfo.InvariantCulture,
+                        "q\n{0:0.####} {1:0.####} {2:0.####} {3:0.####} {4:0.###} {5:0.###} cm\n/{6} Do\nQ\n",
+                        mA, mB, mC, mD, mE, mF, imName);
+                }
             }
 
             // 1. Highlighters first (with /BM /Multiply so dark PDF text underneath remains razor-sharp!)
@@ -1802,7 +1977,7 @@ namespace PdfSplitApp
                     if (op < 0.995f || wantHi)
                         sb.Append("/").Append(gsName).Append(" gs\n");
                     sb.AppendFormat(CultureInfo.InvariantCulture, "{0:0.###} {1:0.###} {2:0.###} RG {3:0.###} {4:0.###} {5:0.###} rg\n", r, gr, b, r, gr, b);
-                    sb.AppendFormat(CultureInfo.InvariantCulture, "{0:0.###} w {1} J 1 j\n", Math.Max(0.5f, st.WidthPts), wantHi ? 1 : 1);
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "{0:0.###} w {1} J 1 j\n", Math.Max(0.5f, st.WidthPts), wantHi ? 2 : 1);
 
                     if (st.Points.Count == 1)
                     {
@@ -2032,11 +2207,12 @@ namespace PdfSplitApp
         {
             int w = bmp.Width;
             int h = bmp.Height;
-            var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData bd = null;
             byte[] rgb = new byte[w * h * 3];
             byte[] alpha = new byte[w * h];
             try
             {
+                bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
                 byte[] row = new byte[Math.Abs(bd.Stride)];
                 int ri = 0, ai = 0;
                 for (int y = 0; y < h; y++)
@@ -2058,7 +2234,7 @@ namespace PdfSplitApp
                     }
                 }
             }
-            finally { bmp.UnlockBits(bd); }
+            finally { if (bd != null) { try { bmp.UnlockBits(bd); } catch { } } }
             rgbZ = ZlibCompress(rgb);
             alphaZ = ZlibCompress(alpha);
         }

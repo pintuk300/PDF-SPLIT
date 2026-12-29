@@ -26,12 +26,26 @@ namespace PdfSplitApp
 
         public static bool IsFileEncrypted(string path)
         {
+            bool encrypted;
+            string error;
+            return TryCheckFileEncrypted(path, out encrypted, out error) && encrypted;
+        }
+
+        public static bool TryCheckFileEncrypted(string path, out bool encrypted, out string error)
+        {
+            encrypted = false;
+            error = null;
             try
             {
                 var r = new PdfDocumentReader(File.ReadAllBytes(path));
-                return r.IsEncrypted;
+                encrypted = r.IsEncrypted;
+                return true;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         /// <summary>
@@ -44,6 +58,11 @@ namespace PdfSplitApp
                 throw new InvalidDataException("PDF data empty hai.");
             if (string.IsNullOrEmpty(userPassword))
                 throw new ArgumentException("Password khali nahi ho sakta.");
+            for (int ci = 0; ci < userPassword.Length; ci++)
+            {
+                if (userPassword[ci] > 255)
+                    throw new ArgumentException("RC4 PDF password me sirf standard ASCII / Latin-1 characters (0-255) allowed hain. Unicode/Hindi characters supported nahi hain.");
+            }
 
             var reader = new PdfDocumentReader(plainPdfBytes);
             if (reader.IsEncrypted)
@@ -53,30 +72,39 @@ namespace PdfSplitApp
             if (rootRef == null)
                 throw new InvalidDataException("Invalid PDF: /Root nahi mila.");
 
-            // Generate random 16-byte document /ID
+            // Generate random 16-byte document /ID and independent 32-byte owner password bytes
             byte[] fileId = new byte[16];
+            byte[] ownerPwdBytes = new byte[32];
             using (var rng = RandomNumberGenerator.Create())
+            {
                 rng.GetBytes(fileId);
+                rng.GetBytes(ownerPwdBytes);
+            }
 
             // Standard permissions: -4 allows printing, copying & annotations once opened with password
             int permissions = -4;
             byte[] userPwdBytes = PadPassword(userPassword);
-            // Owner password uses a strong random derivation so open password is required cleanly
-            byte[] ownerPwdBytes = PadPassword(userPassword + "#MZH#" + BitConverter.ToString(fileId));
 
             byte[] oEntry = ComputeOwnerEntry(ownerPwdBytes, userPwdBytes, 3, 16);
             byte[] encKey = ComputeFileEncryptionKey(userPwdBytes, oEntry, permissions, fileId, 3, 16);
             byte[] uEntry = ComputeUserEntry(encKey, fileId, 3);
 
-            // Collect and clone all reachable/existing objects cleanly
+            // Collect and clone all live non-system objects cleanly (skip free entries, /XRef, and /ObjStm)
             var objNums = new List<int>(reader.GetXRefObjectNumbers());
             objNums.Sort();
             var idMap = new Dictionary<int, int>();
             var objects = new List<PdfVal>();
             foreach (int oldId in objNums)
             {
+                byte et; long eo; int eg;
+                if (!reader.TryGetXRefEntry(oldId, out et, out eo, out eg) || et == 0) continue;
                 PdfVal val = reader.GetObject(oldId);
                 if (val == null || val is PdfNull) continue;
+                if (val is PdfStream)
+                {
+                    var tName = reader.Resolve(((PdfStream)val).Dict.Get("Type")) as PdfName;
+                    if (tName != null && (tName.Name == "XRef" || tName.Name == "ObjStm")) continue;
+                }
                 objects.Add(null);
                 idMap[oldId] = objects.Count;
             }
@@ -86,7 +114,9 @@ namespace PdfSplitApp
                 int newId;
                 if (!idMap.TryGetValue(oldId, out newId)) continue;
                 PdfVal val = reader.GetObject(oldId);
-                objects[newId - 1] = RemapAndTransform(val, idMap, encKey, newId, 16, true, true);
+                byte et; long eo; int eg;
+                bool inObjStm = reader.TryGetXRefEntry(oldId, out et, out eo, out eg) && et == 2;
+                objects[newId - 1] = RemapAndTransform(val, idMap, encKey, newId, 0, 16, !inObjStm, true);
             }
 
             // Build /Encrypt dictionary (V=2, R=3, Length=128)
@@ -109,7 +139,10 @@ namespace PdfSplitApp
             var infoRef = reader.Trailer.Get("Info") as PdfRef;
             if (infoRef != null) idMap.TryGetValue(infoRef.ObjNum, out newInfoId);
 
-            WriteCleanPdf(outputPath, reader.HeaderVersion, objects, newRootId, newInfoId, encObjId, fileId);
+            string outVer = reader.HeaderVersion;
+            if (string.IsNullOrEmpty(outVer) || string.CompareOrdinal(outVer, "1.4") < 0)
+                outVer = "1.4";
+            WriteCleanPdf(outputPath, outVer, objects, newRootId, newInfoId, encObjId, fileId);
         }
 
         /// <summary>
@@ -119,7 +152,19 @@ namespace PdfSplitApp
         public static void DecryptPdfFileToFile(string inputPath, string password, string outputPath)
         {
             byte[] plain = DecryptPdfBytesToBytes(File.ReadAllBytes(inputPath), password);
-            File.WriteAllBytes(outputPath, plain);
+            string dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmpPath = outputPath + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tmpPath, plain);
+                PdfLosslessSplitter.ReplaceFileAtomically(tmpPath, outputPath);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
         }
 
         public static byte[] DecryptPdfBytesToBytes(byte[] data, string password)
@@ -139,11 +184,14 @@ namespace PdfSplitApp
             int v = GetInt(encDict, reader, "V", 1);
             int r = GetInt(encDict, reader, "R", 2);
             if (r != 2 && r != 3)
-                throw new NotSupportedException("Ye PDF AES-256 (R=" + r + ") encrypted hai. Abhi RC4 40/128-bit (PDF 1.4–1.6) supported hai.");
+            {
+                string kind = r == 4 ? "AES-128 / Crypt Filters (R=4)" : ("AES-256 (R=" + r + ")");
+                throw new NotSupportedException("Ye PDF " + kind + " encrypted hai. Abhi RC4 40/128-bit (V=1/2, R=2/3) supported hai.");
+            }
 
-            int bitLen = GetInt(encDict, reader, "Length", v == 1 ? 40 : 128);
+            int bitLen = (v == 1) ? 40 : GetInt(encDict, reader, "Length", 40);
             int keyLen = Math.Max(5, Math.Min(16, bitLen / 8));
-            int p = GetInt(encDict, reader, "P", 0);
+            int p = GetInt32Raw(encDict, reader, "P", 0);
 
             var oStr = reader.Resolve(encDict.Get("O")) as PdfString;
             var uStr = reader.Resolve(encDict.Get("U")) as PdfString;
@@ -162,6 +210,13 @@ namespace PdfSplitApp
             if (encKey == null)
                 throw new UnauthorizedAccessException("Galat password! Kripya sahi password enter karein.");
 
+            // Allow PdfDocumentReader to decrypt /ObjStm streams BEFORE reading compressed objects (ISO 32000-1 §7.6.1)!
+            reader.SetStreamDecryptor((sObjId, sGen, raw) =>
+            {
+                byte[] sk = DeriveObjectKey(encKey, sObjId, sGen);
+                return Rc4(sk, raw);
+            });
+
             var encRef = reader.Trailer.Get("Encrypt") as PdfRef;
             int skipEncId = encRef != null ? encRef.ObjNum : -1;
 
@@ -176,8 +231,15 @@ namespace PdfSplitApp
             foreach (int oldId in objNums)
             {
                 if (oldId == skipEncId) continue;
+                byte et; long eo; int eg;
+                if (!reader.TryGetXRefEntry(oldId, out et, out eo, out eg) || et == 0) continue;
                 PdfVal val = reader.GetObject(oldId);
                 if (val == null || val is PdfNull) continue;
+                if (val is PdfStream)
+                {
+                    var tName = reader.Resolve(((PdfStream)val).Dict.Get("Type")) as PdfName;
+                    if (tName != null && (tName.Name == "XRef" || tName.Name == "ObjStm")) continue;
+                }
                 objects.Add(null);
                 idMap[oldId] = objects.Count;
             }
@@ -187,9 +249,12 @@ namespace PdfSplitApp
                 if (oldId == skipEncId) continue;
                 int newId;
                 if (!idMap.TryGetValue(oldId, out newId)) continue;
+                byte et; long eo; int eg;
+                reader.TryGetXRefEntry(oldId, out et, out eo, out eg);
                 PdfVal val = reader.GetObject(oldId);
-                // Decrypt using ORIGINAL object number (oldId) as required by ISO 32000-1!
-                objects[newId - 1] = RemapAndTransform(val, idMap, encKey, oldId, keyLen, true, false);
+                // Type-2 objects came from already-decrypted /ObjStm; NEVER double-decrypt their strings!
+                bool decryptStrings = (et != 2);
+                objects[newId - 1] = RemapAndTransform(val, idMap, encKey, oldId, eg, keyLen, decryptStrings, false);
             }
 
             int newRootId;
@@ -211,6 +276,13 @@ namespace PdfSplitApp
         {
             var n = r.Resolve(d.Get(key)) as PdfNum;
             return n != null ? n.AsInt : fallback;
+        }
+
+        private static int GetInt32Raw(PdfDict d, PdfDocumentReader r, string key, int fallback)
+        {
+            var n = r.Resolve(d.Get(key)) as PdfNum;
+            if (n == null) return fallback;
+            return unchecked((int)(long)Math.Round(n.Value));
         }
 
         private static byte[] TryAuthenticate(string password, byte[] oBytes, byte[] uBytes, int p, byte[] fileId, int r, int keyLen)
@@ -393,7 +465,7 @@ namespace PdfSplitApp
             return dst;
         }
 
-        private static PdfVal RemapAndTransform(PdfVal v, Dictionary<int, int> idMap, byte[] fileKey, int objNumForCrypt, int keyLen, bool transformStrings, bool isEncrypt)
+        private static PdfVal RemapAndTransform(PdfVal v, Dictionary<int, int> idMap, byte[] fileKey, int objNumForCrypt, int genForCrypt, int keyLen, bool transformStrings, bool isEncrypt)
         {
             if (v == null) return PdfNull.Instance;
             if (v is PdfRef)
@@ -407,7 +479,7 @@ namespace PdfSplitApp
                 var ps = (PdfString)v;
                 if (!transformStrings || ps.Bytes == null || ps.Bytes.Length == 0)
                     return new PdfString(ps.Bytes != null ? (byte[])ps.Bytes.Clone() : new byte[0], ps.IsHex);
-                byte[] objKey = DeriveObjectKey(fileKey, objNumForCrypt, 0);
+                byte[] objKey = DeriveObjectKey(fileKey, objNumForCrypt, genForCrypt);
                 // RC4 is symmetric (encrypt == decrypt)
                 return new PdfString(Rc4(objKey, ps.Bytes), ps.IsHex);
             }
@@ -416,7 +488,7 @@ namespace PdfSplitApp
                 var src = (PdfArray)v;
                 var dst = new PdfArray();
                 for (int i = 0; i < src.Items.Count; i++)
-                    dst.Items.Add(RemapAndTransform(src.Items[i], idMap, fileKey, objNumForCrypt, keyLen, transformStrings, isEncrypt));
+                    dst.Items.Add(RemapAndTransform(src.Items[i], idMap, fileKey, objNumForCrypt, genForCrypt, keyLen, transformStrings, isEncrypt));
                 return dst;
             }
             if (v is PdfDict)
@@ -427,15 +499,15 @@ namespace PdfSplitApp
                 {
                     // Never transform /ID entries inside dicts
                     bool tf = transformStrings && k != "ID";
-                    dst.Set(k, RemapAndTransform(src.Get(k), idMap, fileKey, objNumForCrypt, keyLen, tf, isEncrypt));
+                    dst.Set(k, RemapAndTransform(src.Get(k), idMap, fileKey, objNumForCrypt, genForCrypt, keyLen, tf, isEncrypt));
                 }
                 return dst;
             }
             if (v is PdfStream)
             {
                 var src = (PdfStream)v;
-                var dstDict = (PdfDict)RemapAndTransform(src.Dict, idMap, fileKey, objNumForCrypt, keyLen, transformStrings, isEncrypt);
-                byte[] objKey = DeriveObjectKey(fileKey, objNumForCrypt, 0);
+                var dstDict = (PdfDict)RemapAndTransform(src.Dict, idMap, fileKey, objNumForCrypt, genForCrypt, keyLen, transformStrings, isEncrypt);
+                byte[] objKey = DeriveObjectKey(fileKey, objNumForCrypt, genForCrypt);
                 byte[] data = Rc4(objKey, src.RawData);
                 dstDict.Set("Length", new PdfNum(data.Length));
                 return new PdfStream(dstDict, data);
@@ -445,9 +517,18 @@ namespace PdfSplitApp
 
         private static void WriteCleanPdf(string path, string version, List<PdfVal> objects, int rootId, int infoId, int encObjId, byte[] fileId)
         {
-            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
+            try
             {
-                WriteCleanPdfToStream(fs, version, objects, rootId, infoId, encObjId, fileId);
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                {
+                    WriteCleanPdfToStream(fs, version, objects, rootId, infoId, encObjId, fileId);
+                }
+                PdfLosslessSplitter.ReplaceFileAtomically(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
         }
 

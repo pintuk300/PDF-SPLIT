@@ -136,6 +136,40 @@ namespace PdfSplitApp
         }
     }
 
+    internal sealed class PageLayoutSlot
+    {
+        public int PageIndex;
+        public int SourceDocId;
+        public int LocalPageIndex;
+        public bool IsImage;
+        public bool IsTall;
+        public double PdfW;
+        public double PdfH;
+        public int WidthPx;
+        public int HeightPx;
+        public long TopPx;
+        public long BottomPx { get { return TopPx + HeightPx; } }
+        public PageRenderSource Source;
+        public bool TiledBuildFailed;
+    }
+
+    internal sealed class WorkerSlotSnap
+    {
+        public int PageIndex;
+        public int SourceDocId;
+        public int LocalPageIndex;
+        public bool IsImage;
+        public bool IsTall;
+        public double PdfW;
+        public double PdfH;
+        public int WidthPx;
+        public int HeightPx;
+        public long TopPx;
+        public long BottomPx { get { return TopPx + HeightPx; } }
+        public PageRenderSource Source;
+        public bool TiledBuildFailed;
+    }
+
     internal sealed class PageEditState
     {
         public List<double> Cuts = new List<double>();
@@ -704,7 +738,7 @@ namespace PdfSplitApp
             int padX = _compact ? 7 : 9;
             int gap = _compact ? 4 : 5;
             Width = padX + iconW + gap + textW + padX;
-            Height = 32;
+            Height = 26;
         }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
@@ -822,6 +856,280 @@ namespace PdfSplitApp
         }
     }
 
+    internal sealed class HeaderCircleArrowButton : Control
+    {
+        private readonly bool _isUp;
+        private bool _hover = false;
+        private bool _pressed = false;
+
+        public HeaderCircleArrowButton(bool isUp)
+        {
+            _isUp = isUp;
+            Width = 26;
+            Height = 26;
+            Cursor = Cursors.Hand;
+            TabStop = false;
+            SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.SupportsTransparentBackColor,
+                true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+
+            var r = new RectangleF(1.75f, 1.75f, Width - 3.5f, Height - 3.5f);
+            Color stroke = !Enabled
+                ? Color.FromArgb(182, 192, 204)
+                : (_pressed ? Color.FromArgb(29, 78, 216) : (_hover ? Color.FromArgb(15, 23, 42) : Color.FromArgb(71, 85, 105)));
+            Color fill = !Enabled
+                ? Color.Transparent
+                : (_pressed ? Color.FromArgb(219, 234, 254) : (_hover ? Color.FromArgb(241, 245, 249) : Color.Transparent));
+
+            if (fill != Color.Transparent)
+            {
+                using (var fb = new SolidBrush(fill))
+                    g.FillEllipse(fb, r);
+            }
+            using (var pen = new Pen(stroke, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawEllipse(pen, r);
+                float cx = Width * 0.5f;
+                float cy = Height * 0.5f;
+                float dir = _isUp ? -1f : 1f;
+                g.DrawLine(pen, cx, cy - 4.6f * dir, cx, cy + 4.4f * dir);
+                g.DrawLines(pen, new PointF[]
+                {
+                    new PointF(cx - 3.7f, cy + 0.9f * dir),
+                    new PointF(cx, cy + 4.6f * dir),
+                    new PointF(cx + 3.7f, cy + 0.9f * dir)
+                });
+            }
+        }
+    }
+
+    internal sealed class HeaderPageNavControl : Panel
+    {
+        private readonly HeaderCircleArrowButton _btnPrev;
+        private readonly HeaderCircleArrowButton _btnNext;
+        private readonly TextBox _txtPage;
+        private readonly Label _lblTotal;
+        private readonly Font _fontMain = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        private int _current1 = 0;
+        private int _total = 0;
+        private bool _focusedInput = false;
+        private bool _suppressTextRevert = false;
+        private bool _selectAllOnMouseUp = false;
+
+        public event Action OnPrevRequested;
+        public event Action OnNextRequested;
+        public event Action<int> OnPageJumpRequested;
+        public event Action OnCancelFocusRequested;
+
+        public bool IsInputFocused { get { return _txtPage != null && _txtPage.Focused; } }
+
+        public HeaderPageNavControl()
+        {
+            Height = 32;
+            Width = 148;
+            BackColor = Color.Transparent;
+            Margin = Padding.Empty;
+            Padding = Padding.Empty;
+
+            _btnPrev = new HeaderCircleArrowButton(true) { Location = new Point(2, 3) };
+            _btnPrev.Click += (s, e) =>
+            {
+                if (_txtPage.Focused) { RevertText(); if (OnCancelFocusRequested != null) OnCancelFocusRequested(); }
+                if (OnPrevRequested != null) OnPrevRequested();
+            };
+
+            _btnNext = new HeaderCircleArrowButton(false) { Location = new Point(34, 3) };
+            _btnNext.Click += (s, e) =>
+            {
+                if (_txtPage.Focused) { RevertText(); if (OnCancelFocusRequested != null) OnCancelFocusRequested(); }
+                if (OnNextRequested != null) OnNextRequested();
+            };
+
+            _txtPage = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                TextAlign = HorizontalAlignment.Center,
+                Font = _fontMain,
+                ForeColor = Color.FromArgb(30, 41, 59),
+                BackColor = Color.White,
+                Location = new Point(68, 7),
+                Width = 34,
+                Height = 18,
+                Text = "0",
+                TabStop = true
+            };
+            _txtPage.GotFocus += (s, e) =>
+            {
+                _focusedInput = true;
+                _txtPage.SelectAll();
+                _selectAllOnMouseUp = true;
+                Invalidate();
+            };
+            _txtPage.MouseUp += (s, e) =>
+            {
+                if (_selectAllOnMouseUp)
+                {
+                    _selectAllOnMouseUp = false;
+                    _txtPage.SelectAll();
+                }
+            };
+            _txtPage.LostFocus += (s, e) =>
+            {
+                _focusedInput = false;
+                if (!_suppressTextRevert) RevertText();
+                Invalidate();
+            };
+            _txtPage.KeyPress += (s, e) =>
+            {
+                if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar))
+                    e.Handled = true;
+            };
+            _txtPage.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    CommitPageJump();
+                }
+                else if (e.KeyCode == Keys.Escape)
+                {
+                    e.SuppressKeyPress = true;
+                    RevertText();
+                    if (OnCancelFocusRequested != null) OnCancelFocusRequested();
+                }
+            };
+
+            _lblTotal = new Label
+            {
+                AutoSize = true,
+                Font = _fontMain,
+                ForeColor = Color.FromArgb(71, 85, 105),
+                Text = "/ 0",
+                Location = new Point(108, 7),
+                BackColor = Color.Transparent
+            };
+
+            Controls.Add(_btnPrev);
+            Controls.Add(_btnNext);
+            Controls.Add(_txtPage);
+            Controls.Add(_lblTotal);
+            LayoutParts();
+        }
+
+        public void SetToolTips(ToolTip tt)
+        {
+            if (tt == null) return;
+            tt.SetToolTip(_btnPrev, "Previous Page (PageUp / Left Arrow)");
+            tt.SetToolTip(_btnNext, "Next Page (PageDown / Right Arrow)");
+            tt.SetToolTip(_txtPage, "Type page number and press Enter to jump directly");
+        }
+
+        public void SetState(int currentPage1Based, int totalPages, bool canInteract)
+        {
+            _current1 = currentPage1Based;
+            _total = Math.Max(0, totalPages);
+            bool hasDoc = _total > 0 && currentPage1Based >= 1;
+            _btnPrev.Enabled = canInteract && hasDoc && _current1 > 1;
+            _btnNext.Enabled = canInteract && hasDoc && _current1 < _total;
+            _txtPage.Enabled = canInteract && hasDoc;
+            _txtPage.ForeColor = (canInteract && hasDoc) ? Color.FromArgb(30, 41, 59) : Color.FromArgb(148, 163, 184);
+            _lblTotal.ForeColor = (canInteract && hasDoc) ? Color.FromArgb(71, 85, 105) : Color.FromArgb(148, 163, 184);
+
+            if (!_txtPage.Focused)
+            {
+                string target = hasDoc ? _current1.ToString(CultureInfo.InvariantCulture) : "—";
+                if (_txtPage.Text != target) _txtPage.Text = target;
+            }
+            string totalText = hasDoc ? ("/ " + _total.ToString(CultureInfo.InvariantCulture)) : "/ 0";
+            if (_lblTotal.Text != totalText)
+            {
+                _lblTotal.Text = totalText;
+                LayoutParts();
+            }
+            Invalidate();
+        }
+
+        private void LayoutParts()
+        {
+            int digits = Math.Max(2, _total.ToString(CultureInfo.InvariantCulture).Length);
+            int inputW = digits <= 2 ? 32 : (digits == 3 ? 40 : 48);
+            _txtPage.Width = inputW;
+            _lblTotal.Location = new Point(_txtPage.Right + 6, 7);
+            int needed = _lblTotal.Right + 6;
+            if (Width != needed) Width = needed;
+        }
+
+        private void RevertText()
+        {
+            string target = (_total > 0 && _current1 >= 1) ? _current1.ToString(CultureInfo.InvariantCulture) : "—";
+            if (_txtPage.Text != target) _txtPage.Text = target;
+        }
+
+        private void CommitPageJump()
+        {
+            if (_total <= 0) { RevertText(); return; }
+            int target;
+            if (!int.TryParse(_txtPage.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out target))
+            {
+                RevertText();
+                if (OnCancelFocusRequested != null) OnCancelFocusRequested();
+                return;
+            }
+            target = Math.Max(1, Math.Min(_total, target));
+            _suppressTextRevert = true;
+            try
+            {
+                _current1 = target;
+                _txtPage.Text = target.ToString(CultureInfo.InvariantCulture);
+                if (OnPageJumpRequested != null) OnPageJumpRequested(target);
+                if (OnCancelFocusRequested != null) OnCancelFocusRequested();
+            }
+            finally
+            {
+                _suppressTextRevert = false;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            Color lineCol = !_txtPage.Enabled
+                ? Color.FromArgb(203, 213, 225)
+                : (_focusedInput ? Color.FromArgb(37, 99, 235) : Color.FromArgb(148, 163, 184));
+            float lw = _focusedInput ? 1.6f : 1.0f;
+            float y = _txtPage.Bottom + 1.5f;
+            using (var pen = new Pen(lineCol, lw))
+                g.DrawLine(pen, _txtPage.Left - 2, y, _txtPage.Right + 2, y);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fontMain.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private const double TALL_PAGE_THRESHOLD_PTS = 1800.0;
@@ -836,6 +1144,22 @@ namespace PdfSplitApp
         private readonly List<LoadedPage> _loadedPages = new List<LoadedPage>();
         private int _currentPage = -1;
         private PageRenderSource _currentSource;
+        private readonly List<PageLayoutSlot> _slots = new List<PageLayoutSlot>();
+        private long _totalContentHeight = 0;
+        private int _contentWidth = 0;
+        private double _vScrollScale = 1.0;
+        private int _scrollDir = 1;
+        private readonly System.Windows.Forms.Timer _smoothScrollTimer;
+        private bool _smoothActiveY = false;
+        private double _smoothCurY = 0;
+        private double _smoothTargetY = 0;
+        private bool _smoothActiveX = false;
+        private double _smoothCurX = 0;
+        private double _smoothTargetX = 0;
+        private int _tileRepaintQueued = 0;
+        private List<WorkerSlotSnap> _workerSlotsSnap = new List<WorkerSlotSnap>();
+        private readonly Dictionary<string, string> _lastGoodKeyByTile = new Dictionary<string, string>();
+        private readonly HashSet<string> _tiledBuildFailed = new HashSet<string>();
 
         private readonly Dictionary<int, PageEditState> _pageStates = new Dictionary<int, PageEditState>();
         private readonly Dictionary<int, Stack<PageEditState>> _undoStacks = new Dictionary<int, Stack<PageEditState>>();
@@ -850,15 +1174,15 @@ namespace PdfSplitApp
         private readonly Dictionary<string, Bitmap> _bmpCache = new Dictionary<string, Bitmap>();
         private readonly LinkedList<string> _lruOrder = new LinkedList<string>();
         private long _cacheBytes = 0;
-        private const long MAX_CACHE_BYTES = 96L * 1024L * 1024L;
+        private const long MAX_CACHE_BYTES = 192L * 1024L * 1024L;
         private readonly HashSet<string> _inFlight = new HashSet<string>();
         private readonly HashSet<string> _tileFailed = new HashSet<string>();
         private bool _tileWorkerRunning = false;
         private int _tileWorkerToken = 0;
-        private int _canvasViewTop = 0;
-        private int _canvasViewBot = 800;
-        private int _canvasPrefTop = 0;
-        private int _canvasPrefBot = 1600;
+        private long _canvasViewTop = 0;
+        private long _canvasViewBot = 800;
+        private long _canvasPrefTop = 0;
+        private long _canvasPrefBot = 2400;
         private int _loadGeneration = 0;
 
         // UI zoom state
@@ -900,18 +1224,43 @@ namespace PdfSplitApp
         private bool _gridMode = false;
         private CropInsets _globalCropTemplate = new CropInsets();
 
-        // A4 Split Hints segmented toggle inside topBar (mutually exclusive visual horizontal guides)
+        // A4 Split Hints segmented toggle placed on right side of _annotBar (mutually exclusive visual horizontal guides)
         private readonly Panel _topBarRef;
         private readonly FlowLayoutPanel _topLeftRef;
         private readonly Panel _outTopPanelRef;
+        private readonly Label _lblOutTopRef;
         private readonly FlowLayoutPanel _topRightRef;
-        private readonly Panel _topHintsPanel;
+        private readonly HeaderPageNavControl _topPageNav;
+        private readonly Panel _annotBarRef;
+        private readonly FlowLayoutPanel _annotToolsFlowRef;
+        private readonly Panel _annotSepRef;
+        private readonly FlowLayoutPanel _annotRightWrapRef;
+        private readonly Panel _annotHintsPanel;
+        private readonly Panel _annotHintsSep;
         private readonly SplitHintToggleButton _btnHintA4Portrait;
         private readonly SplitHintToggleButton _btnHintA4Landscape;
         private bool _showA4PortraitHints = false;
         private bool _showA4LandscapeHints = false;
         private string _lastHintTipP = null;
         private string _lastHintTipL = null;
+        private TrackBar _rotTrackBar;
+        private TextBox _rotDegBox;
+        private Button _btnRotReset;
+        private bool _syncingRotUi = false;
+        private bool _cancelingRotDeg = false;
+        private bool _updatingScrollbars = false;
+        private int _lastAnnotOptsWidth = -1;
+        private int _docIdSeq = 0;
+
+        // Cached shared UI fonts (eliminates recurring GDI handle leaks inside RebuildAnnotOptionsPanel & menus)
+        private readonly Font _fOptReg80 = new Font("Segoe UI", 8.0f, FontStyle.Regular);
+        private readonly Font _fOptBold80 = new Font("Segoe UI", 8.0f, FontStyle.Bold);
+        private readonly Font _fOptReg825 = new Font("Segoe UI", 8.25f, FontStyle.Regular);
+        private readonly Font _fOptBold825 = new Font("Segoe UI", 8.25f, FontStyle.Bold);
+        private readonly Font _fOptReg85 = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+        private readonly Font _fOptBold85 = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        private readonly Font _fOptBold90 = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+        private readonly Font _fOptTag68 = new Font("Segoe UI", 6.8f, FontStyle.Bold);
 
         // Adobe-style Annotation Toolbar & state
         private readonly Panel _annotBar;
@@ -983,9 +1332,7 @@ namespace PdfSplitApp
         private readonly HScrollBar _hScroll;
         private readonly Panel _scrollCorner;
 
-        private readonly Button _btnPrev;
-        private readonly Label _lblPageInfo;
-        private readonly Button _btnNext;
+        private readonly Label _lblDocStats;
 
         private readonly Button _btnUndo;
         private readonly Button _btnRedo;
@@ -999,7 +1346,7 @@ namespace PdfSplitApp
         {
             _initialFile = initialFile;
             _toolTip = new ToolTip { InitialDelay = 250, ReshowDelay = 120, AutoPopDelay = 5000 };
-            _optDropMenu = new ContextMenuStrip { ShowImageMargin = false, Font = new Font("Segoe UI", 9.0f) };
+            _optDropMenu = new ContextMenuStrip { ShowImageMargin = false, Font = _fOptBold90 };
             _optHoverTimer = new System.Windows.Forms.Timer { Interval = 160 };
             _optHoverTimer.Tick += (s, e) =>
             {
@@ -1040,6 +1387,9 @@ namespace PdfSplitApp
                     _thumbRepaintTimer.Stop();
                 }
             };
+
+            _smoothScrollTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _smoothScrollTimer.Tick += SmoothScrollTimer_Tick;
 
             // --- TOP TOOLBAR ---
             var topBar = new Panel
@@ -1100,13 +1450,14 @@ namespace PdfSplitApp
             var lblOutTop = new Label
             {
                 Dock = DockStyle.Left,
-                Width = 58,
+                Width = 54,
                 Text = "Output:",
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = Color.FromArgb(71, 85, 105),
                 Font = new Font("Segoe UI", 8.75f, FontStyle.Bold),
                 Padding = new Padding(0, 0, 4, 0)
             };
+            _lblOutTopRef = lblOutTop;
             var outBoxWrap = new Panel
             {
                 Dock = DockStyle.Fill,
@@ -1270,36 +1621,25 @@ namespace PdfSplitApp
             topRight.Controls.Add(_btnCropReset);
             topRight.Controls.Add(_btnClearPage);
 
-            // Standard segmented A4 Split Hints pair (Portrait | Landscape) placed right next to Output box in topBar
+            // Adobe-style Header Page Navigation (↑ ↓  [ 1 ] / 36) in topBar
             _topBarRef = topBar;
             _topLeftRef = topLeft;
             _outTopPanelRef = outTopPanel;
             _topRightRef = topRight;
 
-            _topHintsPanel = new Panel
-            {
-                Dock = DockStyle.Left,
-                BackColor = Color.Transparent,
-                Padding = new Padding(6, 1, 4, 0)
-            };
-            _btnHintA4Portrait = new SplitHintToggleButton("A4 Portrait", "A4-P", false);
-            _btnHintA4Portrait.Click += (s, e) => ToggleA4PortraitHints();
-            _toolTip.SetToolTip(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Click to turn ON/OFF");
-
-            _btnHintA4Landscape = new SplitHintToggleButton("A4 Landscape", "A4-L", true);
-            _btnHintA4Landscape.Click += (s, e) => ToggleA4LandscapeHints();
-            _toolTip.SetToolTip(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Click to turn ON/OFF");
-
-            _topHintsPanel.Controls.Add(_btnHintA4Portrait);
-            _topHintsPanel.Controls.Add(_btnHintA4Landscape);
-            LayoutTopHintsPair(false);
+            _topPageNav = new HeaderPageNavControl { Dock = DockStyle.Left, Padding = new Padding(8, 0, 0, 0) };
+            _topPageNav.SetToolTips(_toolTip);
+            _topPageNav.OnPrevRequested += GoPrevPage;
+            _topPageNav.OnNextRequested += GoNextPage;
+            _topPageNav.OnPageJumpRequested += page1 => GoToPage(page1 - 1);
+            _topPageNav.OnCancelFocusRequested += () => { if (_gridMode) _gridCanvas.Focus(); else _canvas.Focus(); };
 
             topBar.Controls.Add(topSpacerFill);
             topBar.Controls.Add(topRight);
-            topBar.Controls.Add(_topHintsPanel);
+            topBar.Controls.Add(_topPageNav);
             topBar.Controls.Add(outTopPanel);
             topBar.Controls.Add(topLeft);
-            topBar.Resize += (s, e) => UpdateTopSplitHintsLayout();
+            topBar.Resize += (s, e) => UpdateTopBarResponsiveLayout();
 
             // --- ADOBE-STYLE SLIM ANNOTATION TOOLBAR (Pen, Highlighter, Eraser, Text, Tick, Cross) ---
             _annotBar = new Panel
@@ -1368,12 +1708,46 @@ namespace PdfSplitApp
                 Margin = Padding.Empty
             };
             _btnPdfLock = new PdfLockButton(28, 26) { Margin = new Padding(0, 0, 6, 0) };
+            _annotBarRef = _annotBar;
+            _annotToolsFlowRef = annotToolsFlow;
+            _annotSepRef = annotSep;
+            _annotRightWrapRef = annotRightWrap;
+
+            _annotHintsPanel = new Panel
+            {
+                Height = 26,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 4, 0),
+                Padding = Padding.Empty
+            };
+            _btnHintA4Portrait = new SplitHintToggleButton("A4 Portrait", "A4-P", false);
+            _btnHintA4Portrait.Click += (s, e) => ToggleA4PortraitHints();
+            _toolTip.SetToolTip(_btnHintA4Portrait, "A4 Portrait Split Hint (210 × 297 mm) — Click to turn ON/OFF");
+
+            _btnHintA4Landscape = new SplitHintToggleButton("A4 Landscape", "A4-L", true);
+            _btnHintA4Landscape.Click += (s, e) => ToggleA4LandscapeHints();
+            _toolTip.SetToolTip(_btnHintA4Landscape, "A4 Landscape Split Hint (297 × 210 mm) — Click to turn ON/OFF");
+
+            _annotHintsPanel.Controls.Add(_btnHintA4Portrait);
+            _annotHintsPanel.Controls.Add(_btnHintA4Landscape);
+            LayoutHintsPair(false);
+
+            _annotHintsSep = new Panel
+            {
+                Width = 1,
+                Height = 18,
+                BackColor = Color.FromArgb(226, 232, 240),
+                Margin = new Padding(4, 4, 8, 0)
+            };
+            annotRightWrap.Controls.Add(_annotHintsPanel);
+            annotRightWrap.Controls.Add(_annotHintsSep);
+            _annotBar.Resize += (s, e) => UpdateSplitHintsLayout();
             Action<Control> openLockMenu = target =>
             {
                 if (_processing) return;
-                _optDropMenu.Items.Clear();
+                ClearOptDropMenu();
                 var miProtect = new ToolStripMenuItem("🔒  Protect PDF (Set Password)...") { Enabled = HasAnyPages };
-                miProtect.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+                miProtect.Font = _fOptBold90;
                 miProtect.Click += (s, e) => PromptProtectPdf();
                 _optDropMenu.Items.Add(miProtect);
 
@@ -1395,9 +1769,9 @@ namespace PdfSplitApp
             Action<Button> openImageSigMenu = target =>
             {
                 if (_processing || !HasAnyPages) return;
-                _optDropMenu.Items.Clear();
+                ClearOptDropMenu();
                 var miAddSig = new ToolStripMenuItem("✍  Insert Signature (Color & Thickness)...");
-                miAddSig.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+                miAddSig.Font = _fOptBold90;
                 miAddSig.Click += (s, e) => PromptInsertImageOntoPage(true);
                 _optDropMenu.Items.Add(miAddSig);
 
@@ -1487,6 +1861,18 @@ namespace PdfSplitApp
             leftActions.Controls.Add(_btnUndo);
             leftActions.Controls.Add(_btnRedo);
 
+            _lblDocStats = new Label
+            {
+                Dock = DockStyle.Left,
+                AutoSize = true,
+                Text = "No PDF loaded",
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.FromArgb(51, 65, 85),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                UseMnemonic = false,
+                Padding = new Padding(14, 9, 8, 0)
+            };
+
             _lblStatus = new Label
             {
                 Dock = DockStyle.Fill,
@@ -1500,46 +1886,8 @@ namespace PdfSplitApp
             };
 
             actionBar.Controls.Add(_lblStatus);
+            actionBar.Controls.Add(_lblDocStats);
             actionBar.Controls.Add(leftActions);
-
-            // --- NAVIGATION BAR ---
-            var navBar = new Panel
-            {
-                Dock = DockStyle.Bottom,
-                Height = 38,
-                BackColor = Color.FromArgb(248, 250, 252),
-                Padding = new Padding(12, 4, 12, 4)
-            };
-            navBar.Paint += (s, e) =>
-            {
-                using (var pen = new Pen(Color.FromArgb(226, 232, 240)))
-                    e.Graphics.DrawLine(pen, 0, 0, navBar.Width, 0);
-            };
-
-            _btnPrev = MakeFlatButton("<< PREVIOUS", Color.White, Color.FromArgb(30, 41, 59), 114, 28);
-            _btnPrev.Dock = DockStyle.Left;
-            _btnPrev.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
-            _btnPrev.FlatAppearance.BorderSize = 1;
-            _btnPrev.Click += (s, e) => GoPrevPage();
-
-            _btnNext = MakeFlatButton("NEXT >>", Color.White, Color.FromArgb(30, 41, 59), 114, 28);
-            _btnNext.Dock = DockStyle.Right;
-            _btnNext.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
-            _btnNext.FlatAppearance.BorderSize = 1;
-            _btnNext.Click += (s, e) => GoNextPage();
-
-            _lblPageInfo = new Label
-            {
-                Dock = DockStyle.Fill,
-                Text = "No file loaded",
-                TextAlign = ContentAlignment.MiddleCenter,
-                ForeColor = Color.FromArgb(30, 41, 59),
-                Font = new Font("Segoe UI", 9.25f, FontStyle.Bold)
-            };
-
-            navBar.Controls.Add(_lblPageInfo);
-            navBar.Controls.Add(_btnPrev);
-            navBar.Controls.Add(_btnNext);
 
             // --- CENTER CANVAS + SCROLLBARS ---
             _viewHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(226, 232, 240) };
@@ -1594,9 +1942,13 @@ namespace PdfSplitApp
             _canvas.OnWhiteoutSelected += Canvas_OnWhiteoutSelected;
             _canvas.OnAreaCopied += Canvas_OnAreaCopied;
             _canvas.OnImageSelected += Canvas_OnImageSelected;
+            _canvas.OnImageRotationChanged += deg => SyncSelectedImageRotationUi(deg);
+            _canvas.OnActiveEditPageChanged += Canvas_OnActiveEditPageChanged;
             _canvas.OnExternalImagesDropped += Canvas_OnExternalImagesDropped;
+            _canvas.OnExternalPdfDropped += files => HandleExternalFilesDrop(files, Point.Empty, true);
             _canvas.OnImageAction += Canvas_OnImageAction;
-            _canvas.HighResRegionCapturer = CaptureHighResPdfRegion;
+            _canvas.StateProvider = GetOrCreateState;
+            _canvas.HighResRegionCapturerForPage = CaptureHighResPdfRegion;
             _canvas.CropAll = _chkCropAll.Checked;
             _canvas.OnOpenRequested += PromptOpenPdf;
             _canvas.OnWheelScroll += Canvas_WheelScroll;
@@ -1605,9 +1957,9 @@ namespace PdfSplitApp
             _canvas.TileDrawer = DrawCachedTileLocked;
             _canvas.Resize += (s, e) =>
             {
-                if (_currentPage >= 0)
+                if (_loadedPages.Count > 0 && _slots.Count > 0)
                 {
-                    if (_fitWidth) RelayoutCurrentPage(false);
+                    if (_fitWidth) RelayoutDocument(true);
                     else UpdateScrollbars();
                 }
             };
@@ -1615,14 +1967,20 @@ namespace PdfSplitApp
             _vScroll.Scroll += (s, e) =>
             {
                 if (_suppressScrollEvent) return;
-                int clamped = Math.Max(0, Math.Min(MaxScrollY, e.NewValue));
-                _canvas.ScrollY = clamped;
-                _canvas.Invalidate();
+                StopSmoothScroll();
+                long newDocY = VScrollValueToDocY(e.NewValue);
+                long clamped = Math.Max(0L, Math.Min(MaxScrollYLong, newDocY));
+                if (clamped != _canvas.ScrollYLong)
+                    _scrollDir = clamped > _canvas.ScrollYLong ? 1 : -1;
+                _canvas.ScrollYLong = clamped;
+                SyncCurrentPageFromScroll();
                 EnsureVisibleTilesAndPrefetch();
+                _canvas.Invalidate();
             };
             _hScroll.Scroll += (s, e) =>
             {
                 if (_suppressScrollEvent) return;
+                _smoothActiveX = false;
                 int clamped = Math.Max(0, Math.Min(MaxScrollX, e.NewValue));
                 _canvas.ScrollX = clamped;
                 _canvas.Invalidate();
@@ -1636,7 +1994,6 @@ namespace PdfSplitApp
             viewHost.Controls.Add(_gridVScroll);
 
             Controls.Add(viewHost);
-            Controls.Add(navBar);
             Controls.Add(actionBar);
             Controls.Add(_lblHint);
             Controls.Add(_compressBar);
@@ -1665,64 +2022,29 @@ namespace PdfSplitApp
                 if (_processing || _gridMode) return;
                 var all = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (all == null || all.Length == 0) return;
-                var valid = new List<string>();
-                bool hasPdf = false;
-                bool hasImage = false;
-                foreach (string f in all)
-                {
-                    if (!File.Exists(f) || !PageGridCanvas.IsSupportedExternalFile(f)) continue;
-                    valid.Add(f);
-                    if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) hasPdf = true;
-                    else hasImage = true;
-                }
-                if (valid.Count == 0) return;
-
-                if (!HasAnyPages)
-                {
-                    OpenFilesAsNewDocument(valid.ToArray());
-                }
-                else if (hasImage && !hasPdf)
-                {
-                    // Dropping JPG/PNG onto an open PDF page places it directly onto the page with Auto-Blend!
-                    Point cPt = _canvas.PointToClient(new Point(e.X, e.Y));
-                    if (_canvas.ClientRectangle.Contains(cPt) && _currentPage >= 0)
-                    {
-                        Canvas_OnExternalImagesDropped(valid.ToArray(), cPt);
-                    }
-                    else
-                    {
-                        SyncCustomOrder();
-                        AddExternalFilesAsync(valid.ToArray(), _customOrder.Count, true);
-                    }
-                }
-                else
-                {
-                    var choice = MessageBox.Show(this,
-                        "Is current PDF me " + valid.Count + " file(s) ADD karein?\n\n• Yes = Current document me add karein (Grid View)\n• No = Nayi file ke roop me open karein\n• Cancel = Kuch mat karein",
-                        "Add or Open",
-                        MessageBoxButtons.YesNoCancel,
-                        MessageBoxIcon.Question);
-                    if (choice == DialogResult.Yes)
-                    {
-                        SyncCustomOrder();
-                        AddExternalFilesAsync(valid.ToArray(), _customOrder.Count, true);
-                    }
-                    else if (choice == DialogResult.No)
-                    {
-                        OpenFilesAsNewDocument(valid.ToArray());
-                    }
-                }
+                HandleExternalFilesDrop(all, new Point(e.X, e.Y), false);
             };
 
             KeyDown += MainForm_KeyDown;
             Shown += MainForm_Shown;
             FormClosing += (s, e) =>
             {
+                _smoothScrollTimer.Stop();
+                _smoothScrollTimer.Dispose();
                 _thumbRepaintTimer.Stop();
                 _thumbRepaintTimer.Dispose();
                 _optHoverTimer.Stop();
                 _optHoverTimer.Dispose();
+                ClearOptDropMenu();
                 _optDropMenu.Dispose();
+                _fOptReg80.Dispose();
+                _fOptBold80.Dispose();
+                _fOptReg825.Dispose();
+                _fOptBold825.Dispose();
+                _fOptReg85.Dispose();
+                _fOptBold85.Dispose();
+                _fOptBold90.Dispose();
+                _fOptTag68.Dispose();
                 if (_clipImage != null) { _clipImage.InvalidateCache(); if (_clipImage.RawBitmap != null) try { _clipImage.RawBitmap.Dispose(); } catch { } _clipImage = null; }
                 _toolTip.Dispose();
                 DisposeDocAndCache();
@@ -1823,6 +2145,9 @@ namespace PdfSplitApp
             _optHoverTimer.Stop();
             _optHoverTarget = null;
             _optHoverOpenAction = null;
+            _rotTrackBar = null;
+            _rotDegBox = null;
+            _btnRotReset = null;
             _annotOptions.SuspendLayout();
             while (_annotOptions.Controls.Count > 0)
             {
@@ -1831,6 +2156,9 @@ namespace PdfSplitApp
                 ctrl.Dispose();
             }
 
+            int editPage = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex
+                : _currentPage;
             AnnotationTool showMode = _activeTool;
             if (showMode == AnnotationTool.SelectCut || showMode == AnnotationTool.None)
             {
@@ -1839,13 +2167,13 @@ namespace PdfSplitApp
                 else if (_canvas.SelectedWhiteoutIndex >= 0) showMode = AnnotationTool.Eraser;
                 else if (_canvas.SelectedSymbolIndex >= 0)
                 {
-                    var curAnn = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? GetOrCreateState(_currentPage).Annotations : null;
+                    var curAnn = (editPage >= 0 && editPage < _loadedPages.Count) ? GetOrCreateState(editPage).Annotations : null;
                     if (curAnn != null && _canvas.SelectedSymbolIndex < curAnn.Symbols.Count)
                         showMode = curAnn.Symbols[_canvas.SelectedSymbolIndex].Kind == StampSymbolKind.Tick ? AnnotationTool.Tick : AnnotationTool.Cross;
                 }
                 else if (_canvas.SelectedStrokeIndex >= 0)
                 {
-                    var curAnn = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? GetOrCreateState(_currentPage).Annotations : null;
+                    var curAnn = (editPage >= 0 && editPage < _loadedPages.Count) ? GetOrCreateState(editPage).Annotations : null;
                     if (curAnn != null && _canvas.SelectedStrokeIndex < curAnn.Strokes.Count)
                     {
                         var selSt = curAnn.Strokes[_canvas.SelectedStrokeIndex];
@@ -1866,7 +2194,7 @@ namespace PdfSplitApp
                         RebuildAnnotOptionsPanel();
                     });
                 AddOptLabel("Size:");
-                var cmb = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5f), Margin = new Padding(2, 4, 8, 0), TabStop = false };
+                var cmb = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDownList, Font = _fOptReg85, Margin = new Padding(2, 4, 8, 0), TabStop = false };
                 cmb.Items.AddRange(new object[] { "1 pt", "2 pt", "3 pt", "4 pt", "6 pt", "8 pt" });
                 cmb.Text = ((int)Math.Round(_penWidthPts)) + " pt";
                 if (cmb.SelectedIndex < 0) cmb.SelectedIndex = 1;
@@ -1891,7 +2219,7 @@ namespace PdfSplitApp
                         RebuildAnnotOptionsPanel();
                     });
                 AddOptLabel("Opacity:");
-                var lblPct = new Label { Text = ((int)Math.Round(_hiOpacity * 100f)) + "%", AutoSize = false, Width = 38, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), ForeColor = Color.FromArgb(30, 41, 59), Margin = new Padding(2, 6, 4, 0) };
+                var lblPct = new Label { Text = ((int)Math.Round(_hiOpacity * 100f)) + "%", AutoSize = false, Width = 38, TextAlign = ContentAlignment.MiddleLeft, Font = _fOptBold85, ForeColor = Color.FromArgb(30, 41, 59), Margin = new Padding(2, 6, 4, 0) };
                 var tb = new TrackBar { Width = 92, Height = 24, AutoSize = false, Minimum = 10, Maximum = 100, Value = Math.Max(10, Math.Min(100, (int)Math.Round(_hiOpacity * 100f))), TickStyle = TickStyle.None, Margin = new Padding(0, 3, 0, 0), TabStop = false };
                 tb.MouseDown += (s, e) =>
                 {
@@ -1924,7 +2252,7 @@ namespace PdfSplitApp
                 _annotOptions.Controls.Add(tb);
                 _annotOptions.Controls.Add(lblPct);
                 AddOptLabel("Size:");
-                var cmb = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5f), Margin = new Padding(2, 4, 6, 0), TabStop = false };
+                var cmb = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDownList, Font = _fOptReg85, Margin = new Padding(2, 4, 6, 0), TabStop = false };
                 cmb.Items.AddRange(new object[] { "8 pt", "12 pt", "14 pt", "16 pt", "20 pt", "24 pt", "30 pt", "36 pt" });
                 cmb.Text = ((int)Math.Round(_hiWidthPts)) + " pt";
                 if (cmb.SelectedIndex < 0) cmb.SelectedIndex = 3;
@@ -1941,14 +2269,14 @@ namespace PdfSplitApp
             {
                 bool hasSelWhiteout = (_canvas.SelectedWhiteoutIndex >= 0);
                 bool hasSelEraserStroke = false;
-                if (_canvas.SelectedStrokeIndex >= 0 && _currentPage >= 0 && _currentPage < _loadedPages.Count)
+                if (_canvas.SelectedStrokeIndex >= 0 && editPage >= 0 && editPage < _loadedPages.Count)
                 {
-                    var sAnn = GetOrCreateState(_currentPage).Annotations;
+                    var sAnn = GetOrCreateState(editPage).Annotations;
                     if (sAnn != null && _canvas.SelectedStrokeIndex < sAnn.Strokes.Count && sAnn.Strokes[_canvas.SelectedStrokeIndex].IsEraser)
                         hasSelEraserStroke = true;
                 }
 
-                var pageAnn = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? GetOrCreateState(_currentPage).Annotations : null;
+                var pageAnn = (editPage >= 0 && editPage < _loadedPages.Count) ? GetOrCreateState(editPage).Annotations : null;
                 bool flatOn = (pageAnn != null && pageAnn.FlattenRedacted);
 
                 // Minimalist Single Mode Dropdown (Hover or Click!): Brush ● / Brush ■ / Whiteout Box / Annot / Redact
@@ -1963,7 +2291,7 @@ namespace PdfSplitApp
                     flatOn ? Color.FromArgb(220, 38, 38) : Color.FromArgb(37, 99, 235));
                 Action<Button> openErMenu = target =>
                 {
-                    _optDropMenu.Items.Clear();
+                    ClearOptDropMenu();
                     AddCheckMenuItem("●  Brush (Round) — Erase page text/elements", _eraserMode == EraserMode.Brush && _eraserShape == EraserShape.Round, () =>
                     { _eraserMode = EraserMode.Brush; _eraserShape = EraserShape.Round; _eyedropperActive = false; PushToolSettingsToCanvas(); RebuildAnnotOptionsPanel(); UpdateToolHint(); });
                     AddCheckMenuItem("■  Brush (Square) — Clean straight edges", _eraserMode == EraserMode.Brush && _eraserShape == EraserShape.Square, () =>
@@ -1975,21 +2303,21 @@ namespace PdfSplitApp
                     _optDropMenu.Items.Add(new ToolStripSeparator());
                     AddCheckMenuItem("🔒  Permanent Redact (Flatten page at 240 DPI on Save)", flatOn, () =>
                     {
-                        if (_processing || _currentPage < 0) return;
-                        var st = GetOrCreateState(_currentPage);
+                        if (_processing || editPage < 0 || editPage >= _loadedPages.Count) return;
+                        var st = GetOrCreateState(editPage);
                         if (!st.Annotations.FlattenRedacted)
                         {
                             var dr = MessageBox.Show(this,
                                 "Permanent Redact Mode ON karein?\n\nSave karte waqt is page ko 240 DPI crisp image me flatten kar diya jayega taaki mitaye hue PDF text ko koi copy, select ya search na kar sake.\n\n• Baaki sabhi pages 100% lossless vector rahenge.\n• Jab tak save na karein tab tak Ctrl+Z Undo chalta rahega.",
                                 "Permanent Redact (Adobe Style)", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                             if (dr != DialogResult.Yes) return;
-                            PushUndoSnapshot(_currentPage, st);
+                            PushUndoSnapshot(editPage, st);
                             st.Annotations.FlattenRedacted = true;
                             SetStatus("Permanent Redact ON — this page will flatten at 240 DPI on Save", Color.FromArgb(185, 28, 28));
                         }
                         else
                         {
-                            PushUndoSnapshot(_currentPage, st);
+                            PushUndoSnapshot(editPage, st);
                             st.Annotations.FlattenRedacted = false;
                             SetStatus("Permanent Redact OFF — lossless vector erase mode", Color.FromArgb(51, 65, 85));
                         }
@@ -2075,14 +2403,15 @@ namespace PdfSplitApp
                 // Compact Brush Size dropdown
                 if (_eraserMode == EraserMode.Brush || _eraserMode == EraserMode.Annot || hasSelEraserStroke)
                 {
-                    var cmb = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDown, Font = new Font("Segoe UI", 8.25f), Margin = new Padding(2, 4, 4, 0), TabStop = false };
+                    var cmb = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDown, Font = _fOptReg825, Margin = new Padding(2, 4, 4, 0), TabStop = false };
                     cmb.Items.AddRange(new object[] { "6", "10", "14", "18", "26", "36", "50", "72" });
                     cmb.Text = ((int)Math.Round(_eraserRadiusPts)).ToString(CultureInfo.InvariantCulture);
+                    bool suppressErLost = false;
                     Action commitSz = () =>
                     {
                         if (_syncingOptionsUi) return;
                         float val = ParseLeadingFloat(cmb.Text.Trim(), _eraserRadiusPts);
-                        if (val >= 2f && val <= 200f)
+                        if (val >= 2f && val <= 200f && Math.Abs(val - _eraserRadiusPts) >= 0.05f)
                         {
                             _eraserRadiusPts = val;
                             PushToolSettingsToCanvas();
@@ -2090,8 +2419,17 @@ namespace PdfSplitApp
                         }
                     };
                     cmb.SelectedIndexChanged += (s, e) => commitSz();
-                    cmb.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; commitSz(); _canvas.Focus(); } };
-                    cmb.LostFocus += (s, e) => commitSz();
+                    cmb.KeyDown += (s, e) =>
+                    {
+                        if (e.KeyCode == Keys.Enter)
+                        {
+                            e.SuppressKeyPress = true;
+                            suppressErLost = true;
+                            try { commitSz(); _canvas.Focus(); }
+                            finally { suppressErLost = false; }
+                        }
+                    };
+                    cmb.LostFocus += (s, e) => { if (!suppressErLost) commitSz(); };
                     _toolTip.SetToolTip(cmb, "Eraser Size in pt (Shortcuts: [ smaller, ] bigger)");
                     _annotOptions.Controls.Add(cmb);
                 }
@@ -2105,12 +2443,12 @@ namespace PdfSplitApp
                     btnClr.Enabled = (pageAnn != null && pageAnn.HasInk);
                     btnClr.Click += (s, e) =>
                     {
-                        if (_processing || _currentPage < 0) return;
-                        var st = GetOrCreateState(_currentPage);
+                        if (_processing || editPage < 0 || editPage >= _loadedPages.Count) return;
+                        var st = GetOrCreateState(editPage);
                         if (!st.Annotations.HasInk) return;
-                        PushUndoSnapshot(_currentPage, st);
+                        PushUndoSnapshot(editPage, st);
                         st.Annotations.ClearInk();
-                        _canvas.UpdateState(st);
+                        _canvas.RefreshEditState(st);
                         RebuildAnnotOptionsPanel();
                         UpdateUiState();
                     };
@@ -2124,12 +2462,12 @@ namespace PdfSplitApp
                     btnClrEr.Enabled = (pageAnn != null && pageAnn.HasErasers);
                     btnClrEr.Click += (s, e) =>
                     {
-                        if (_processing || _currentPage < 0) return;
-                        var st = GetOrCreateState(_currentPage);
+                        if (_processing || editPage < 0 || editPage >= _loadedPages.Count) return;
+                        var st = GetOrCreateState(editPage);
                         if (!st.Annotations.HasErasers) return;
-                        PushUndoSnapshot(_currentPage, st);
+                        PushUndoSnapshot(editPage, st);
                         st.Annotations.ClearErasers();
-                        _canvas.UpdateState(st);
+                        _canvas.RefreshEditState(st);
                         RebuildAnnotOptionsPanel();
                         UpdateUiState();
                     };
@@ -2153,7 +2491,7 @@ namespace PdfSplitApp
                     DropDownStyle = ComboBoxStyle.DropDownList,
                     DrawMode = DrawMode.OwnerDrawFixed,
                     ItemHeight = 25,
-                    Font = new Font("Segoe UI", 8.5f),
+                    Font = _fOptReg85,
                     Margin = new Padding(0, 4, 4, 0),
                     TabStop = false,
                     MaxDropDownItems = 14
@@ -2195,12 +2533,11 @@ namespace PdfSplitApp
 
                     if (isDropItem && isHw)
                     {
-                        using (var tagF = new Font("Segoe UI", 6.8f, FontStyle.Bold))
                         using (var tagBr = new SolidBrush(isSelected ? Color.FromArgb(37, 99, 235) : Color.FromArgb(100, 116, 139)))
                         using (var tagSf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
                         {
                             var tagR = new Rectangle(ev.Bounds.Right - 76, ev.Bounds.Top, 70, ev.Bounds.Height);
-                            ev.Graphics.DrawString("Handwriting", tagF, tagBr, tagR, tagSf);
+                            ev.Graphics.DrawString("Handwriting", _fOptTag68, tagBr, tagR, tagSf);
                         }
                     }
                 };
@@ -2217,22 +2554,32 @@ namespace PdfSplitApp
                 _annotOptions.Controls.Add(cmbFont);
 
                 // Editable dropdown: choose preset OR type ANY custom font size!
-                var cmbSz = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDown, Font = new Font("Segoe UI", 8.5f), Margin = new Padding(0, 4, 5, 0), TabStop = false };
+                var cmbSz = new ComboBox { Width = 54, DropDownStyle = ComboBoxStyle.DropDown, Font = _fOptReg85, Margin = new Padding(0, 4, 5, 0), TabStop = false };
                 cmbSz.Items.AddRange(new object[] { "8", "9", "10", "11", "12", "14", "16", "18", "20", "24", "28", "36", "48", "72" });
                 cmbSz.Text = ((int)Math.Round(_textFontSizePts)).ToString(CultureInfo.InvariantCulture);
+                bool suppressFsLost = false;
                 Action commitFontSize = () =>
                 {
                     if (_syncingOptionsUi) return;
                     float val;
-                    if (float.TryParse(cmbSz.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out val) && val >= 5f && val <= 200f)
+                    if (float.TryParse(cmbSz.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out val) && val >= 5f && val <= 200f && Math.Abs(val - _textFontSizePts) >= 0.05f)
                     {
                         _textFontSizePts = val;
                         ApplyTextStyleChange();
                     }
                 };
                 cmbSz.SelectedIndexChanged += (s, e) => commitFontSize();
-                cmbSz.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; commitFontSize(); _canvas.Focus(); } };
-                cmbSz.LostFocus += (s, e) => commitFontSize();
+                cmbSz.KeyDown += (s, e) =>
+                {
+                    if (e.KeyCode == Keys.Enter)
+                    {
+                        e.SuppressKeyPress = true;
+                        suppressFsLost = true;
+                        try { commitFontSize(); _canvas.Focus(); }
+                        finally { suppressFsLost = false; }
+                    }
+                };
+                cmbSz.LostFocus += (s, e) => { if (!suppressFsLost) commitFontSize(); };
                 _toolTip.SetToolTip(cmbSz, "Font size (pick or type custom size 5–200)");
                 _annotOptions.Controls.Add(cmbSz);
 
@@ -2268,7 +2615,7 @@ namespace PdfSplitApp
                         _areaAutoCut ? Color.FromArgb(220, 38, 38) : Color.FromArgb(37, 99, 235));
                     Action<Button> openShapeMenu = target =>
                     {
-                        _optDropMenu.Items.Clear();
+                        ClearOptDropMenu();
                         AddCheckMenuItem("▭  Rectangle  —  Auto-copy area", _areaShape == AreaSelectShape.Rect, () =>
                         { _areaShape = AreaSelectShape.Rect; PushToolSettingsToCanvas(); RebuildAnnotOptionsPanel(); });
                         AddCheckMenuItem("◯  Round / Oval  —  Circular seal / stamp", _areaShape == AreaSelectShape.Round, () =>
@@ -2297,7 +2644,7 @@ namespace PdfSplitApp
                     _imgBlendMode == ImageBlendMode.Normal ? Color.FromArgb(203, 213, 225) : Color.FromArgb(16, 185, 129));
                 Action<Button> openBlendMenu = target =>
                 {
-                    _optDropMenu.Items.Clear();
+                    ClearOptDropMenu();
                     AddCheckMenuItem("Auto Blend  —  Transparent paper (Stamps / Text)", _imgBlendMode == ImageBlendMode.AutoKnockout, () =>
                     { _imgBlendMode = ImageBlendMode.AutoKnockout; ApplyImageBlendToSelected(true); RebuildAnnotOptionsPanel(); });
                     AddCheckMenuItem("BG Match  —  Re-tint background to page color", _imgBlendMode == ImageBlendMode.BgMatch, () =>
@@ -2308,7 +2655,7 @@ namespace PdfSplitApp
                     {
                         _optDropMenu.Items.Add(new ToolStripSeparator());
                         var hdr = new ToolStripMenuItem("Blend Strength:") { Enabled = false };
-                        hdr.Font = new Font("Segoe UI", 8.0f, FontStyle.Bold);
+                        hdr.Font = _fOptBold80;
                         _optDropMenu.Items.Add(hdr);
                         int[] presets = new int[] { 12, 24, 36, 48 };
                         string[] pNames = new string[] { "Light (12%)", "Normal (24%)", "Strong (36%)", "Max (48%)" };
@@ -2325,25 +2672,173 @@ namespace PdfSplitApp
                 _toolTip.SetToolTip(btnBlendDrop, "Background Blending (Hover or Click) — Makes pasted images/signatures blend invisibly!");
                 _annotOptions.Controls.Add(btnBlendDrop);
 
-                // 3) Selected Image vs Signature toggle + Signature-ONLY Ink Color / Darkness / Thickness!
+                // 3) Selected Image vs Signature toggle + Smooth Precision Rotation + Signature-ONLY Ink controls!
                 ImageAnnotation selIm = null;
-                if (_canvas.SelectedImageIndex >= 0 && _currentPage >= 0 && _currentPage < _loadedPages.Count)
+                if (_canvas.SelectedImageIndex >= 0 && editPage >= 0 && editPage < _loadedPages.Count)
                 {
-                    var curAnn = GetOrCreateState(_currentPage).Annotations;
+                    var curAnn = GetOrCreateState(editPage).Annotations;
                     if (curAnn != null && _canvas.SelectedImageIndex < curAnn.Images.Count)
                         selIm = curAnn.Images[_canvas.SelectedImageIndex];
                 }
                 if (selIm != null)
                 {
+                    // Smooth full-control Rotation bar (-180° .. +180°, 0.1° precision via box or on-canvas handle!)
+                    AddOptLabel("Rot:");
+                    var btnRotMinus = MakeOptPill("−", false, 24);
+                    btnRotMinus.MinimumSize = new Size(24, 24);
+                    btnRotMinus.Padding = Padding.Empty;
+                    btnRotMinus.Margin = new Padding(0, 3, 2, 0);
+                    btnRotMinus.Click += (s, e) =>
+                    {
+                        float step = (ModifierKeys & Keys.Shift) == Keys.Shift ? 0.5f : 1.0f;
+                        ApplyRotationDegToSelectedImage(selIm.RotationDeg - step, true);
+                    };
+                    _toolTip.SetToolTip(btnRotMinus, "Rotate -1° (Hold Shift: -0.5° fine step)");
+                    _annotOptions.Controls.Add(btnRotMinus);
+
+                    int initSlider = Math.Max(-180, Math.Min(180, (int)Math.Round(selIm.RotationDeg)));
+                    var tbRot = new TrackBar
+                    {
+                        Width = 72,
+                        Height = 24,
+                        AutoSize = false,
+                        Minimum = -180,
+                        Maximum = 180,
+                        SmallChange = 1,
+                        LargeChange = 15,
+                        Value = initSlider,
+                        TickStyle = TickStyle.None,
+                        Margin = new Padding(0, 3, 2, 0),
+                        TabStop = false
+                    };
+                    _rotTrackBar = tbRot;
+                    tbRot.MouseDown += (s, e) =>
+                    {
+                        _sliderDragStarted = true;
+                        _canvas.BeginImageEdit();
+                    };
+                    tbRot.Scroll += (s, e) =>
+                    {
+                        if (_syncingRotUi) return;
+                        if (_sliderDragStarted)
+                        {
+                            _canvas.ApplyRotationToSelectedImage(tbRot.Value, false);
+                            SyncSelectedImageRotationUi(tbRot.Value);
+                        }
+                        else
+                        {
+                            // Mouse-wheel scroll on TrackBar without MouseDown: push undo & mark dirty!
+                            ApplyRotationDegToSelectedImage(tbRot.Value, true);
+                        }
+                    };
+                    tbRot.MouseUp += (s, e) =>
+                    {
+                        if (_sliderDragStarted)
+                        {
+                            _sliderDragStarted = false;
+                            _canvas.CommitImageEdit();
+                        }
+                    };
+                    tbRot.KeyUp += (s, e) =>
+                    {
+                        if (_syncingRotUi) return;
+                        ApplyRotationDegToSelectedImage(tbRot.Value, true);
+                    };
+                    _toolTip.SetToolTip(tbRot, "Smooth Free Rotation (-180° to +180°) — Or drag blue handle above image (Ctrl: ultra-fine, Shift: 15° snap)");
+                    _annotOptions.Controls.Add(tbRot);
+
+                    var txtDeg = new TextBox
+                    {
+                        Width = 48,
+                        Height = 22,
+                        TextAlign = HorizontalAlignment.Center,
+                        BorderStyle = BorderStyle.FixedSingle,
+                        Font = _fOptBold825,
+                        ForeColor = Color.FromArgb(30, 41, 59),
+                        BackColor = Color.FromArgb(248, 250, 252),
+                        Text = FormatAngleText(selIm.RotationDeg),
+                        Margin = new Padding(0, 4, 2, 0),
+                        TabStop = false
+                    };
+                    _rotDegBox = txtDeg;
+                    bool suppressDegLost = false;
+                    Action commitDegText = () =>
+                    {
+                        if (_syncingOptionsUi || _syncingRotUi || _cancelingRotDeg) return;
+                        string raw = txtDeg.Text.Trim().Replace("°", "").Trim();
+                        float parsed;
+                        if (float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                        {
+                            ApplyRotationDegToSelectedImage(parsed, true);
+                        }
+                        else
+                        {
+                            SyncSelectedImageRotationUi(selIm.RotationDeg);
+                        }
+                    };
+                    txtDeg.GotFocus += (s, e) => txtDeg.SelectAll();
+                    txtDeg.KeyDown += (s, e) =>
+                    {
+                        if (e.KeyCode == Keys.Enter)
+                        {
+                            e.SuppressKeyPress = true;
+                            suppressDegLost = true;
+                            try { commitDegText(); _canvas.Focus(); }
+                            finally { suppressDegLost = false; }
+                        }
+                        else if (e.KeyCode == Keys.Escape)
+                        {
+                            e.SuppressKeyPress = true;
+                            _cancelingRotDeg = true;
+                            try
+                            {
+                                txtDeg.Text = FormatAngleText(selIm.RotationDeg);
+                                _canvas.Focus();
+                            }
+                            finally
+                            {
+                                _cancelingRotDeg = false;
+                            }
+                        }
+                    };
+                    txtDeg.LostFocus += (s, e) => { if (!suppressDegLost) commitDegText(); };
+                    _toolTip.SetToolTip(txtDeg, "Type exact angle in degrees (-180 to +180, e.g. 2.5 or -14.2) and press Enter");
+                    _annotOptions.Controls.Add(txtDeg);
+
+                    var btnRotPlus = MakeOptPill("+", false, 24);
+                    btnRotPlus.MinimumSize = new Size(24, 24);
+                    btnRotPlus.Padding = Padding.Empty;
+                    btnRotPlus.Margin = new Padding(0, 3, 2, 0);
+                    btnRotPlus.Click += (s, e) =>
+                    {
+                        float step = (ModifierKeys & Keys.Shift) == Keys.Shift ? 0.5f : 1.0f;
+                        ApplyRotationDegToSelectedImage(selIm.RotationDeg + step, true);
+                    };
+                    _toolTip.SetToolTip(btnRotPlus, "Rotate +1° (Hold Shift: +0.5° fine step)");
+                    _annotOptions.Controls.Add(btnRotPlus);
+
+                    bool isRotated = Math.Abs(selIm.RotationDeg) >= 0.05f;
+                    var btnRotReset = MakeOptPill("0°", isRotated, 28,
+                        Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216), Color.FromArgb(147, 197, 253));
+                    btnRotReset.MinimumSize = new Size(28, 24);
+                    btnRotReset.Padding = new Padding(4, 0, 4, 0);
+                    btnRotReset.Margin = new Padding(0, 3, 4, 0);
+                    btnRotReset.Enabled = isRotated;
+                    btnRotReset.Click += (s, e) => ApplyRotationDegToSelectedImage(0f, true);
+                    _toolTip.SetToolTip(btnRotReset, "Reset rotation to 0°");
+                    _rotDegBox.ForeColor = isRotated ? Color.FromArgb(29, 78, 216) : Color.FromArgb(51, 65, 85);
+                    _btnRotReset = btnRotReset;
+                    _annotOptions.Controls.Add(btnRotReset);
+
                     bool isSig = selIm.IsSignature;
-                    var btnModeToggle = MakeOptDropPill(isSig ? "✍ Signature ▾" : "🖼 Image ▾",
+                    var btnModeToggle = MakeOptDropPill(isSig ? "✍ Sig ▾" : "🖼 Img ▾",
                         isSig ? Color.FromArgb(238, 242, 255) : Color.FromArgb(248, 250, 252),
                         isSig ? Color.FromArgb(67, 56, 202) : Color.FromArgb(51, 65, 85),
                         isSig ? Color.FromArgb(129, 140, 248) : Color.FromArgb(203, 213, 225));
-                    btnModeToggle.Margin = new Padding(4, 3, 2, 0);
+                    btnModeToggle.Margin = new Padding(2, 3, 2, 0);
                     Action<Button> openTypeMenu = target =>
                     {
-                        _optDropMenu.Items.Clear();
+                        ClearOptDropMenu();
                         AddCheckMenuItem("✍  Signature Mode  —  Unlock Ink Color, Dark & Thickness (BG untouched)", isSig, () =>
                         {
                             _canvas.ApplySignatureStyleToSelectedImage(true, selIm.RecolorInk, selIm.InkColor, selIm.InkDarkness, selIm.InkThickness, true);
@@ -2419,7 +2914,7 @@ namespace PdfSplitApp
                         btnTone.Margin = new Padding(2, 3, 2, 0);
                         Action<Button> openToneMenu = target =>
                         {
-                            _optDropMenu.Items.Clear();
+                            ClearOptDropMenu();
                             int[] dVals = new int[] { -40, -20, 0, 25, 55, 85, 100 };
                             string[] dNames = new string[] { "Very Light (Halka -40)", "Light (Halka -20)", "Normal (Original)", "Dark (+25)", "Darker (+55)", "Extra Dark (+85)", "Deep Ink (+100)" };
                             for (int i = 0; i < dVals.Length; i++)
@@ -2447,7 +2942,7 @@ namespace PdfSplitApp
                         btnThick.Margin = new Padding(2, 3, 2, 0);
                         Action<Button> openThickMenu = target =>
                         {
-                            _optDropMenu.Items.Clear();
+                            ClearOptDropMenu();
                             int[] tVals = new int[] { -2, -1, 0, 1, 2, 3, 4 };
                             string[] tNames = new string[] { "Very Thin (Patla -2)", "Thin (Patla -1)", "Normal (0)", "Bold (Mota +1)", "Bolder (Mota +2)", "Thick (Mota +3)", "Heavy (Mota +4)" };
                             for (int i = 0; i < tVals.Length; i++)
@@ -2483,27 +2978,38 @@ namespace PdfSplitApp
                 });
 
                 AddOptLabel("Size:");
-                var cmb = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDown, Font = new Font("Segoe UI", 8.5f), Margin = new Padding(2, 4, 6, 0), TabStop = false };
+                var cmb = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDown, Font = _fOptReg85, Margin = new Padding(2, 4, 6, 0), TabStop = false };
                 cmb.Items.AddRange(new object[] { "8", "10", "12", "14", "18", "24", "32", "44", "56" });
                 cmb.Text = ((int)Math.Round(_stampSizePts)).ToString(CultureInfo.InvariantCulture);
+                bool suppressStLost = false;
                 Action applySz = () =>
                 {
                     if (_syncingOptionsUi) return;
                     float val;
-                    if (float.TryParse(cmb.Text.Trim(), out val) && val >= 8f && val <= 140f)
+                    if (float.TryParse(cmb.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out val) && val >= 8f && val <= 140f && Math.Abs(val - _stampSizePts) >= 0.05f)
                     {
                         _stampSizePts = val;
                         ApplySymbolStyleChange(isTick ? StampSymbolKind.Tick : StampSymbolKind.Cross, isTick ? _tickColor : _crossColor, val);
                     }
                 };
                 cmb.SelectedIndexChanged += (s, e) => applySz();
-                cmb.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; applySz(); _canvas.Focus(); } };
-                cmb.LostFocus += (s, e) => applySz();
+                cmb.KeyDown += (s, e) =>
+                {
+                    if (e.KeyCode == Keys.Enter)
+                    {
+                        e.SuppressKeyPress = true;
+                        suppressStLost = true;
+                        try { applySz(); _canvas.Focus(); }
+                        finally { suppressStLost = false; }
+                    }
+                };
+                cmb.LostFocus += (s, e) => { if (!suppressStLost) applySz(); };
                 _annotOptions.Controls.Add(cmb);
             }
             else if (showMode == AnnotationTool.SplitLine)
             {
-                var stCur = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? GetOrCreateState(_currentPage) : null;
+                int splitPg = (editPage >= 0 && editPage < _loadedPages.Count) ? editPage : _currentPage;
+                var stCur = (splitPg >= 0 && splitPg < _loadedPages.Count) ? GetOrCreateState(splitPg) : null;
                 int cutCount = (stCur != null && stCur.Cuts != null) ? stCur.Cuts.Count : 0;
 
                 AddOptLabel("Split Lines: " + cutCount);
@@ -2513,9 +3019,11 @@ namespace PdfSplitApp
                 btnCenter.Margin = new Padding(6, 3, 4, 0);
                 btnCenter.Click += (s, e) =>
                 {
-                    if (_processing || _currentPage < 0) return;
-                    double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
-                    Canvas_AddLine(vh * 0.5);
+                    if (_processing) return;
+                    int pg = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
+                    if (pg < 0 || pg >= _loadedPages.Count) return;
+                    double vh = _loadedPages[pg].Info.VisualHeightPts;
+                    Canvas_AddLine(pg, vh * 0.5);
                     RebuildAnnotOptionsPanel();
                 };
                 _toolTip.SetToolTip(btnCenter, "Add a horizontal split line at the exact 50% vertical center of this page");
@@ -2529,27 +3037,32 @@ namespace PdfSplitApp
                 btnClrCuts.Enabled = (cutCount > 0);
                 btnClrCuts.Click += (s, e) =>
                 {
-                    if (_processing || _currentPage < 0) return;
-                    var st = GetOrCreateState(_currentPage);
+                    if (_processing) return;
+                    int pg = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
+                    if (pg < 0 || pg >= _loadedPages.Count) return;
+                    var st = GetOrCreateState(pg);
                     if (st.Cuts.Count == 0) return;
-                    PushUndoSnapshot(_currentPage, st);
+                    PushUndoSnapshot(pg, st);
                     while (st.Cuts.Count > 0) st.RemoveCut(st.Cuts.Count - 1);
-                    _canvas.UpdateState(st);
+                    _canvas.RefreshEditState(st);
                     RebuildAnnotOptionsPanel();
                     UpdateUiState();
                 };
                 _toolTip.SetToolTip(btnClrCuts, "Remove all horizontal split lines on the current page (Undo safe)");
                 _annotOptions.Controls.Add(btnClrCuts);
 
-                var lblTip = new Label
+                if (_annotOptions.ClientSize.Width >= 500)
                 {
-                    Text = "Click page to draw horizontal cut line  •  Drag to adjust  •  Right-click to delete",
-                    AutoSize = true,
-                    ForeColor = Color.FromArgb(185, 28, 28),
-                    Font = new Font("Segoe UI", 8.0f),
-                    Margin = new Padding(4, 7, 0, 0)
-                };
-                _annotOptions.Controls.Add(lblTip);
+                    var lblTip = new Label
+                    {
+                        Text = "Click page to draw cut line  •  Drag to adjust  •  Right-click to delete",
+                        AutoSize = true,
+                        ForeColor = Color.FromArgb(185, 28, 28),
+                        Font = _fOptReg80,
+                        Margin = new Padding(4, 7, 0, 0)
+                    };
+                    _annotOptions.Controls.Add(lblTip);
+                }
             }
             else if (showMode == AnnotationTool.None)
             {
@@ -2558,7 +3071,7 @@ namespace PdfSplitApp
                     Text = "No tool selected  •  Click any icon above to start  •  Drag existing items to move",
                     AutoSize = true,
                     ForeColor = Color.FromArgb(100, 116, 139),
-                    Font = new Font("Segoe UI", 8.25f),
+                    Font = _fOptReg825,
                     Margin = new Padding(4, 7, 0, 0)
                 };
                 _annotOptions.Controls.Add(lbl);
@@ -2570,14 +3083,78 @@ namespace PdfSplitApp
                     Text = "Select Mode: Click any Text, Signature, Image, Highlighter or Mark to select, move or resize",
                     AutoSize = true,
                     ForeColor = Color.FromArgb(29, 78, 216),
-                    Font = new Font("Segoe UI", 8.25f),
+                    Font = _fOptReg825,
                     Margin = new Padding(4, 7, 0, 0)
                 };
                 _annotOptions.Controls.Add(lbl);
             }
 
             _annotOptions.ResumeLayout(true);
+            _lastAnnotOptsWidth = _annotOptions.ClientSize.Width;
             _syncingOptionsUi = false;
+            UpdateSplitHintsLayout();
+        }
+
+        private static string FormatAngleText(float deg)
+        {
+            float n = ImageAnnotation.NormalizeAngleDeg(deg);
+            if (Math.Abs(n) < 0.05f) n = 0f;
+            return n.ToString("0.#", CultureInfo.InvariantCulture) + "°";
+        }
+
+        private void SyncSelectedImageRotationUi(float deg)
+        {
+            if (_syncingRotUi) return;
+            _syncingRotUi = true;
+            try
+            {
+                float n = ImageAnnotation.NormalizeAngleDeg(deg);
+                if (Math.Abs(n) < 0.05f) n = 0f;
+                bool isRot = Math.Abs(n) >= 0.05f;
+                if (_rotTrackBar != null && !_rotTrackBar.IsDisposed)
+                {
+                    int iv = Math.Max(-180, Math.Min(180, (int)Math.Round(n)));
+                    if (_rotTrackBar.Value != iv) _rotTrackBar.Value = iv;
+                }
+                if (_rotDegBox != null && !_rotDegBox.IsDisposed && !_rotDegBox.Focused)
+                {
+                    string txt = FormatAngleText(n);
+                    if (_rotDegBox.Text != txt) _rotDegBox.Text = txt;
+                    _rotDegBox.ForeColor = isRot ? Color.FromArgb(29, 78, 216) : Color.FromArgb(51, 65, 85);
+                }
+                if (_btnRotReset != null && !_btnRotReset.IsDisposed)
+                {
+                    _btnRotReset.Enabled = isRot;
+                    _btnRotReset.BackColor = isRot ? Color.FromArgb(239, 246, 255) : Color.FromArgb(248, 250, 252);
+                    _btnRotReset.ForeColor = isRot ? Color.FromArgb(29, 78, 216) : Color.FromArgb(51, 65, 85);
+                }
+            }
+            finally
+            {
+                _syncingRotUi = false;
+            }
+        }
+
+        private void ApplyRotationDegToSelectedImage(float deg, bool pushUndo)
+        {
+            float n = ImageAnnotation.NormalizeAngleDeg(deg);
+            if (Math.Abs(n) < 0.05f) n = 0f;
+            _canvas.ApplyRotationToSelectedImage(n, pushUndo);
+            SyncSelectedImageRotationUi(n);
+        }
+
+        private void Canvas_OnActiveEditPageChanged(int pageIdx)
+        {
+            if (pageIdx < 0 || pageIdx >= _loadedPages.Count) return;
+            if (_currentPage != pageIdx)
+            {
+                _currentPage = pageIdx;
+                UpdateUiState();
+            }
+            else
+            {
+                UpdateSplitHintsInfo();
+            }
         }
 
         private void AddOptLabel(string text)
@@ -2587,7 +3164,7 @@ namespace PdfSplitApp
                 Text = text,
                 AutoSize = true,
                 ForeColor = Color.FromArgb(71, 85, 105),
-                Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
+                Font = _fOptBold825,
                 Margin = new Padding(2, 7, 2, 0)
             });
         }
@@ -2607,12 +3184,12 @@ namespace PdfSplitApp
             }
         }
 
-        private static Button MakeOptPill(string text, bool active, int width)
+        private Button MakeOptPill(string text, bool active, int width)
         {
             return MakeOptPill(text, active, width, Color.FromArgb(219, 234, 254), Color.FromArgb(29, 78, 216), Color.FromArgb(37, 99, 235));
         }
 
-        private static Button MakeOptPill(string text, bool active, int width, Color activeBg, Color activeFg, Color activeBorder)
+        private Button MakeOptPill(string text, bool active, int width, Color activeBg, Color activeFg, Color activeBorder)
         {
             // AutoSize guarantees ZERO clipped letters ("Roun", "Lass", "Cu") on any Windows DPI scaling (100%–200%)!
             var b = new Button
@@ -2625,7 +3202,7 @@ namespace PdfSplitApp
                 Padding = new Padding(7, 0, 7, 0),
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
-                Font = new Font("Segoe UI", 8.25f, active ? FontStyle.Bold : FontStyle.Regular),
+                Font = active ? _fOptBold825 : _fOptReg825,
                 Margin = new Padding(0, 3, 4, 0),
                 TabStop = false,
                 UseVisualStyleBackColor = false,
@@ -2637,7 +3214,7 @@ namespace PdfSplitApp
             return b;
         }
 
-        private static Button MakeOptDropPill(string text, Color bg, Color fg, Color border)
+        private Button MakeOptDropPill(string text, Color bg, Color fg, Color border)
         {
             var b = new Button
             {
@@ -2649,7 +3226,7 @@ namespace PdfSplitApp
                 Padding = new Padding(8, 0, 8, 0),
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
-                Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
+                Font = _fOptBold825,
                 Margin = new Padding(0, 3, 5, 0),
                 TabStop = false,
                 UseVisualStyleBackColor = false,
@@ -2661,10 +3238,20 @@ namespace PdfSplitApp
             return b;
         }
 
+        private void ClearOptDropMenu()
+        {
+            while (_optDropMenu.Items.Count > 0)
+            {
+                var item = _optDropMenu.Items[0];
+                _optDropMenu.Items.RemoveAt(0);
+                item.Dispose();
+            }
+        }
+
         private void AddCheckMenuItem(string text, bool isChecked, Action onClick)
         {
             var mi = new ToolStripMenuItem(text) { Checked = isChecked };
-            if (isChecked) mi.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+            if (isChecked) mi.Font = _fOptBold90;
             mi.Click += (s, e) => onClick();
             _optDropMenu.Items.Add(mi);
         }
@@ -2726,6 +3313,25 @@ namespace PdfSplitApp
             if (action == "copy") CopySelectedImageAction();
             else if (action == "cut") CutSelectedImageAction();
             else if (action == "dup") DuplicateSelectedImageAction();
+            else if (action == "rot_ccw90")
+            {
+                var sel = _canvas.GetSelectedImageClone();
+                if (sel != null)
+                {
+                    try { ApplyRotationDegToSelectedImage(sel.RotationDeg - 90f, true); }
+                    finally { sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { } }
+                }
+            }
+            else if (action == "rot_cw90")
+            {
+                var sel = _canvas.GetSelectedImageClone();
+                if (sel != null)
+                {
+                    try { ApplyRotationDegToSelectedImage(sel.RotationDeg + 90f, true); }
+                    finally { sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { } }
+                }
+            }
+            else if (action == "rot_reset") ApplyRotationDegToSelectedImage(0f, true);
             else if (action == "move_page") PromptTransferSelectedImageToPage(true);
             else if (action == "copy_page") PromptTransferSelectedImageToPage(false);
         }
@@ -2751,8 +3357,9 @@ namespace PdfSplitApp
         {
             var sel = _canvas.GetSelectedImageClone();
             if (sel == null) return;
-            double pageW = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? _loadedPages[_currentPage].Info.VisualWidthPts : 600.0;
-            double pageH = (_currentPage >= 0 && _currentPage < _loadedPages.Count) ? _loadedPages[_currentPage].Info.VisualHeightPts : 800.0;
+            int pg = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
+            double pageW = (pg >= 0 && pg < _loadedPages.Count) ? _loadedPages[pg].Info.VisualWidthPts : 600.0;
+            double pageH = (pg >= 0 && pg < _loadedPages.Count) ? _loadedPages[pg].Info.VisualHeightPts : 800.0;
             sel.XPts = Math.Max(2f, Math.Min(Math.Max(2f, (float)pageW - sel.WidthPts - 2f), sel.XPts + 14f));
             sel.YPts = Math.Max(2f, Math.Min(Math.Max(2f, (float)pageH - sel.HeightPts - 2f), sel.YPts + 14f));
             _canvas.InsertImageAnnotation(sel);
@@ -2816,12 +3423,15 @@ namespace PdfSplitApp
                 return;
             }
 
-            // Place cleanly at center of currently visible viewport (with tiny offset if pasting multiple copies)
+            // Place cleanly at center of currently visible viewport (on the active viewport-center page!)
+            int targetPage = _currentPage;
+            if (targetPage < 0 || targetPage >= _loadedPages.Count) return;
+            _canvas.SwitchEditPage(targetPage);
             PointF centerPts = _canvas.GetViewportCenterPdfPts();
             float off = (_pasteCascade % 6) * 10f;
             _pasteCascade++;
-            double pageW = _loadedPages[_currentPage].Info.VisualWidthPts;
-            double pageH = _loadedPages[_currentPage].Info.VisualHeightPts;
+            double pageW = _loadedPages[targetPage].Info.VisualWidthPts;
+            double pageH = _loadedPages[targetPage].Info.VisualHeightPts;
             toPaste.XPts = Math.Max(4f, Math.Min(Math.Max(4f, (float)pageW - toPaste.WidthPts - 4f), centerPts.X - toPaste.WidthPts * 0.5f + off));
             toPaste.YPts = Math.Max(4f, Math.Min(Math.Max(4f, (float)pageH - toPaste.HeightPts - 4f), centerPts.Y - toPaste.HeightPts * 0.5f + off));
             toPaste.TargetBgColor = _canvas.SampleAutoBgBehindPdfRect(toPaste.GetBoundsPts());
@@ -2829,13 +3439,78 @@ namespace PdfSplitApp
             _canvas.InsertImageAnnotation(toPaste);
             _imgBlendMode = toPaste.BlendMode;
             _imgBlendTolerance = toPaste.BlendTolerance;
-            RebuildAnnotOptionsPanel();
-            SetStatus("Pasted! Drag smoothly to ANY pixel • Drag corners to resize • Arrow keys: 0.5pt nudge", Color.FromArgb(29, 78, 216));
+            if (_activeTool != AnnotationTool.SelectArea && _activeTool != AnnotationTool.SelectCut && _activeTool != AnnotationTool.None)
+                SelectAnnotationTool(AnnotationTool.SelectCut);
+            else
+                RebuildAnnotOptionsPanel();
+            SetStatus("Pasted! Drag to move • Blue handle above to rotate smoothly (Ctrl: fine, Shift: 15°) • Arrows: nudge", Color.FromArgb(29, 78, 216));
         }
 
         private void PromptInsertImageOntoPage()
         {
             PromptInsertImageOntoPage(false);
+        }
+
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(action);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void HandleExternalFilesDrop(string[] all, Point screenPt, bool forcePdfDialog)
+        {
+            if (_processing || _gridMode || all == null || all.Length == 0) return;
+            var valid = new List<string>();
+            bool hasPdf = false;
+            bool hasImage = false;
+            foreach (string f in all)
+            {
+                if (string.IsNullOrEmpty(f) || !File.Exists(f) || !PageGridCanvas.IsSupportedExternalFile(f)) continue;
+                valid.Add(f);
+                if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) hasPdf = true;
+                else hasImage = true;
+            }
+            if (valid.Count == 0) return;
+
+            if (!HasAnyPages)
+            {
+                OpenFilesAsNewDocument(valid.ToArray());
+            }
+            else if (!forcePdfDialog && hasImage && !hasPdf)
+            {
+                Point cPt = _canvas.PointToClient(screenPt);
+                if (_canvas.ClientRectangle.Contains(cPt) && _currentPage >= 0)
+                {
+                    Canvas_OnExternalImagesDropped(valid.ToArray(), cPt);
+                }
+                else
+                {
+                    SyncCustomOrder();
+                    AddExternalFilesAsync(valid.ToArray(), _customOrder.Count, true);
+                }
+            }
+            else
+            {
+                var choice = MessageBox.Show(this,
+                    "Is current PDF me " + valid.Count + " file(s) ADD karein?\n\n• Yes = Current document me add karein (Grid View)\n• No = Nayi file ke roop me open karein\n• Cancel = Kuch mat karein",
+                    "Add or Open",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+                if (choice == DialogResult.Yes)
+                {
+                    SyncCustomOrder();
+                    AddExternalFilesAsync(valid.ToArray(), _customOrder.Count, true);
+                }
+                else if (choice == DialogResult.No)
+                {
+                    OpenFilesAsNewDocument(valid.ToArray());
+                }
+            }
         }
 
         private void PromptInsertImageOntoPage(bool forceSignature)
@@ -2850,6 +3525,7 @@ namespace PdfSplitApp
             {
                 if (ofd.ShowDialog(this) == DialogResult.OK && ofd.FileNames.Length > 0)
                 {
+                    _canvas.SwitchEditPage(_currentPage);
                     PointF c = _canvas.GetViewportCenterPdfPts();
                     InsertImageFilesAtPdfPt(ofd.FileNames, c, forceSignature);
                 }
@@ -2860,6 +3536,12 @@ namespace PdfSplitApp
         {
             if (_processing || !HasAnyPages || files == null || files.Length == 0) return;
             if (_cropMode) ToggleCropMode();
+            int dropPage = _canvas.GetPageIndexAtScreenPt(screenPt);
+            if (dropPage >= 0 && dropPage < _loadedPages.Count)
+            {
+                _canvas.SwitchEditPage(dropPage);
+                _currentPage = dropPage;
+            }
             PointF pdfPt = _canvas.ScreenPointToPdfPtsClamped(screenPt);
             InsertImageFilesAtPdfPt(files, pdfPt, false);
         }
@@ -2871,8 +3553,11 @@ namespace PdfSplitApp
 
         private void InsertImageFilesAtPdfPt(string[] files, PointF pdfCenter, bool forceSignature)
         {
-            double pageW = _loadedPages[_currentPage].Info.VisualWidthPts;
-            double pageH = _loadedPages[_currentPage].Info.VisualHeightPts;
+            int editPg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (editPg < 0 || editPg >= _loadedPages.Count) return;
+            double pageW = _loadedPages[editPg].Info.VisualWidthPts;
+            double pageH = _loadedPages[editPg].Info.VisualHeightPts;
             int placed = 0;
             foreach (string path in files)
             {
@@ -2976,8 +3661,9 @@ namespace PdfSplitApp
                     return;
                 }
 
+                int editPage = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
                 int targetPage = (int)num.Value - 1;
-                if (targetPage == _currentPage && moveNotCopy)
+                if (targetPage == editPage && moveNotCopy)
                 {
                     sel.InvalidateCache(); if (sel.RawBitmap != null) try { sel.RawBitmap.Dispose(); } catch { }
                     return;
@@ -2993,17 +3679,18 @@ namespace PdfSplitApp
                 sel.InvalidateCache();
                 dstSt.Annotations.Images.Add(sel);
                 _currentPage = targetPage;
-                ShowCurrentPage(true);
+                ScrollToPage(targetPage, 0.0, false);
+                _canvas.SwitchEditPage(targetPage);
                 _canvas.SelectImageIndex(dstSt.Annotations.Images.Count - 1);
                 RebuildAnnotOptionsPanel();
                 SetStatus(string.Format("{0} to Page {1}! Drag to adjust", moveNotCopy ? "Moved" : "Copied", targetPage + 1), Color.FromArgb(21, 128, 61));
             }
         }
 
-        private Bitmap CaptureHighResPdfRegion(RectangleF pdfRect)
+        private Bitmap CaptureHighResPdfRegion(int pageIdx, RectangleF pdfRect)
         {
-            if (_currentPage < 0 || _currentPage >= _loadedPages.Count) return null;
-            var lp = _loadedPages[_currentPage];
+            if (pageIdx < 0 || pageIdx >= _loadedPages.Count) return null;
+            var lp = _loadedPages[pageIdx];
             double vw = Math.Max(1.0, lp.Info.VisualWidthPts);
             double vh = Math.Max(1.0, lp.Info.VisualHeightPts);
             float rx = Math.Max(0f, pdfRect.X);
@@ -3016,7 +3703,7 @@ namespace PdfSplitApp
             int targetFullW = Math.Min(1800, Math.Max(800, (int)Math.Round(vw * 2.5)));
             var card = new GridCardModel
             {
-                Key = new PageSliceKey(_currentPage, 0),
+                Key = new PageSliceKey(pageIdx, 0),
                 YTopPts = ry,
                 YBotPts = ry + rh,
                 PageWidthPts = vw,
@@ -3104,11 +3791,14 @@ namespace PdfSplitApp
 
         private void Canvas_AnnotationCommit(PageEditState beforeSnapshot)
         {
-            if (_processing || _currentPage < 0 || beforeSnapshot == null) return;
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex
+                : _currentPage;
+            if (_processing || pg < 0 || beforeSnapshot == null) return;
             bool hadEr = beforeSnapshot.Annotations != null && beforeSnapshot.Annotations.HasErasers;
             bool hadInk = beforeSnapshot.Annotations != null && beforeSnapshot.Annotations.HasInk;
-            PushUndoSnapshot(_currentPage, beforeSnapshot);
-            var curAnn = GetOrCreateState(_currentPage).Annotations;
+            PushUndoSnapshot(pg, beforeSnapshot);
+            var curAnn = GetOrCreateState(pg).Annotations;
             bool hasEr = curAnn != null && curAnn.HasErasers;
             bool hasInk = curAnn != null && curAnn.HasInk;
             if (_activeTool == AnnotationTool.Eraser && (hadEr != hasEr || hadInk != hasInk))
@@ -3219,42 +3909,42 @@ namespace PdfSplitApp
             if (!string.IsNullOrEmpty(_initialFile))
                 LoadPdfFile(_initialFile);
             else
-                BeginInvoke((Action)(() => PromptOpenPdf()));
+                SafeBeginInvoke(() => PromptOpenPdf());
         }
 
         private void MainForm_KeyDown(object sender, KeyEventArgs e)
         {
             if (_processing) return;
             if (_canvas.IsInlineTextEditing) return;
-            if (_txtOutputName.Focused && !e.Control) return;
+            if ((_txtOutputName.Focused || (_topPageNav != null && _topPageNav.IsInputFocused) || (_rotDegBox != null && _rotDegBox.Focused)) && !e.Control) return;
 
             if (e.Control && e.KeyCode == Keys.O) { e.SuppressKeyPress = true; PromptOpenPdf(); }
             else if (e.Control && e.KeyCode == Keys.P) { e.SuppressKeyPress = true; OpenPrintDialog(); }
             else if (e.Control && e.Shift && e.KeyCode == Keys.S) { e.SuppressKeyPress = true; SaveAsAction(); }
             else if (e.Control && e.KeyCode == Keys.S) { e.SuppressKeyPress = true; SaveDirectAction(); }
             else if (e.Control && e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SaveDirectAction(); }
-            else if (e.Control && e.Shift && e.KeyCode == Keys.Z) { e.SuppressKeyPress = true; RedoAction(); }
-            else if (e.Control && e.KeyCode == Keys.Z && !_txtOutputName.Focused) { e.SuppressKeyPress = true; UndoAction(); }
-            else if (e.Control && e.KeyCode == Keys.Y && !_txtOutputName.Focused) { e.SuppressKeyPress = true; RedoAction(); }
+            else if (e.Control && e.Shift && e.KeyCode == Keys.Z && !IsAnyTextInputFocused()) { e.SuppressKeyPress = true; RedoAction(); }
+            else if (e.Control && e.KeyCode == Keys.Z && !IsAnyTextInputFocused()) { e.SuppressKeyPress = true; UndoAction(); }
+            else if (e.Control && e.KeyCode == Keys.Y && !IsAnyTextInputFocused()) { e.SuppressKeyPress = true; RedoAction(); }
             else if (e.Control && (e.KeyCode == Keys.Oemplus || e.KeyCode == Keys.Add)) { e.SuppressKeyPress = true; ChangeZoom(1.2); }
             else if (e.Control && (e.KeyCode == Keys.OemMinus || e.KeyCode == Keys.Subtract)) { e.SuppressKeyPress = true; ChangeZoom(1.0 / 1.2); }
             else if (e.Control && (e.KeyCode == Keys.D0 || e.KeyCode == Keys.NumPad0)) { e.SuppressKeyPress = true; ToggleFitWidth(); }
-            else if (e.Control && e.KeyCode == Keys.C && !_txtOutputName.Focused && !_gridMode && _canvas.SelectedImageIndex >= 0)
+            else if (e.Control && e.KeyCode == Keys.C && !IsAnyTextInputFocused() && !_gridMode && _canvas.SelectedImageIndex >= 0)
             {
                 e.SuppressKeyPress = true;
                 CopySelectedImageAction();
             }
-            else if (e.Control && e.KeyCode == Keys.X && !_txtOutputName.Focused && !_gridMode && _canvas.SelectedImageIndex >= 0)
+            else if (e.Control && e.KeyCode == Keys.X && !IsAnyTextInputFocused() && !_gridMode && _canvas.SelectedImageIndex >= 0)
             {
                 e.SuppressKeyPress = true;
                 CutSelectedImageAction();
             }
-            else if (e.Control && e.KeyCode == Keys.V && !_txtOutputName.Focused && !_gridMode)
+            else if (e.Control && e.KeyCode == Keys.V && !IsAnyTextInputFocused() && !_gridMode)
             {
                 e.SuppressKeyPress = true;
                 PasteImageAction();
             }
-            else if (e.Control && e.KeyCode == Keys.D && !_txtOutputName.Focused && !_gridMode && _canvas.SelectedImageIndex >= 0)
+            else if (e.Control && e.KeyCode == Keys.D && !IsAnyTextInputFocused() && !_gridMode && _canvas.SelectedImageIndex >= 0)
             {
                 e.SuppressKeyPress = true;
                 DuplicateSelectedImageAction();
@@ -3314,6 +4004,8 @@ namespace PdfSplitApp
         private bool IsAnyTextInputFocused()
         {
             if (_txtOutputName != null && _txtOutputName.Focused) return true;
+            if (_topPageNav != null && _topPageNav.IsInputFocused) return true;
+            if (_rotDegBox != null && _rotDegBox.Focused) return true;
             if (_canvas != null && _canvas.IsInlineTextEditing) return true;
             var ac = ActiveControl;
             if (ac is TextBoxBase) return true;
@@ -3322,32 +4014,139 @@ namespace PdfSplitApp
             return false;
         }
 
-        private int MaxScrollY { get { return Math.Max(0, _canvas.ContentHeight - Math.Max(1, _canvas.ClientSize.Height)); } }
-        private int MaxScrollX { get { return Math.Max(0, _canvas.ContentWidth - Math.Max(1, _canvas.ClientSize.Width)); } }
+        private long MaxScrollYLong { get { return Math.Max(0L, _totalContentHeight - Math.Max(1, _canvas.ClientSize.Height)); } }
+        private int MaxScrollY { get { return (int)Math.Min(int.MaxValue, MaxScrollYLong); } }
+        private int MaxScrollX { get { return Math.Max(0, _contentWidth - Math.Max(1, _canvas.ClientSize.Width)); } }
+
+        private long VScrollValueToDocY(int vVal)
+        {
+            if (_vScrollScale <= 1.0001) return Math.Max(0L, vVal);
+            return (long)Math.Round(vVal * _vScrollScale);
+        }
+
+        private int DocYToVScrollValue(long docY)
+        {
+            long clamped = Math.Max(0L, Math.Min(MaxScrollYLong, docY));
+            int raw = _vScrollScale <= 1.0001 ? (int)clamped : (int)Math.Round(clamped / _vScrollScale);
+            int maxThumb = Math.Max(0, _vScroll.Maximum - _vScroll.LargeChange + 1);
+            return Math.Max(0, Math.Min(maxThumb, raw));
+        }
+
+        private void StopSmoothScroll()
+        {
+            _smoothActiveY = false;
+            _smoothActiveX = false;
+            if (_smoothScrollTimer != null && _smoothScrollTimer.Enabled)
+                _smoothScrollTimer.Stop();
+        }
+
+        private void SmoothScrollTimer_Tick(object sender, EventArgs e)
+        {
+            if (IsDisposed || _gridMode || _slots.Count == 0)
+            {
+                StopSmoothScroll();
+                return;
+            }
+
+            bool movedY = false;
+            bool movedX = false;
+            if (_smoothActiveY)
+            {
+                double maxY = MaxScrollYLong;
+                if (_smoothTargetY < 0) _smoothTargetY = 0;
+                if (_smoothTargetY > maxY) _smoothTargetY = maxY;
+                double diff = _smoothTargetY - _smoothCurY;
+                if (Math.Abs(diff) < 0.75)
+                {
+                    _smoothCurY = _smoothTargetY;
+                    _smoothActiveY = false;
+                }
+                else
+                {
+                    _smoothCurY += diff * 0.30;
+                }
+                long newY = Math.Max(0L, Math.Min(MaxScrollYLong, (long)Math.Round(_smoothCurY)));
+                if (newY != _canvas.ScrollYLong)
+                {
+                    _canvas.ScrollYLong = newY;
+                    if (_vScroll.Visible)
+                    {
+                        _suppressScrollEvent = true;
+                        _vScroll.Value = DocYToVScrollValue(newY);
+                        _suppressScrollEvent = false;
+                    }
+                    movedY = true;
+                }
+            }
+
+            if (_smoothActiveX)
+            {
+                double maxX = MaxScrollX;
+                if (_smoothTargetX < 0) _smoothTargetX = 0;
+                if (_smoothTargetX > maxX) _smoothTargetX = maxX;
+                double diff = _smoothTargetX - _smoothCurX;
+                if (Math.Abs(diff) < 0.75)
+                {
+                    _smoothCurX = _smoothTargetX;
+                    _smoothActiveX = false;
+                }
+                else
+                {
+                    _smoothCurX += diff * 0.30;
+                }
+                int newX = Math.Max(0, Math.Min(MaxScrollX, (int)Math.Round(_smoothCurX)));
+                if (newX != _canvas.ScrollX)
+                {
+                    _canvas.ScrollX = newX;
+                    if (_hScroll.Visible)
+                    {
+                        _suppressScrollEvent = true;
+                        _hScroll.Value = Math.Max(0, Math.Min(newX, Math.Max(0, _hScroll.Maximum - _hScroll.LargeChange + 1)));
+                        _suppressScrollEvent = false;
+                    }
+                    movedX = true;
+                }
+            }
+
+            if (movedY)
+            {
+                SyncCurrentPageFromScroll();
+                EnsureVisibleTilesAndPrefetch();
+            }
+            if (movedY || movedX)
+            {
+                _canvas.Invalidate();
+            }
+            if (!_smoothActiveY && !_smoothActiveX)
+            {
+                _smoothScrollTimer.Stop();
+            }
+        }
 
         private void ScrollToTop()
         {
-            if (!_vScroll.Visible) return;
-            _suppressScrollEvent = true;
-            _vScroll.Value = 0;
-            _suppressScrollEvent = false;
-            _canvas.ScrollY = 0;
-            _canvas.Invalidate();
+            if (_slots.Count == 0) return;
+            StopSmoothScroll();
+            _scrollDir = -1;
+            _canvas.ScrollYLong = 0;
+            if (_vScroll.Visible) { _suppressScrollEvent = true; _vScroll.Value = 0; _suppressScrollEvent = false; }
+            SyncCurrentPageFromScroll();
             EnsureVisibleTilesAndPrefetch();
+            _canvas.Invalidate();
         }
 
         private void ScrollToBottom()
         {
-            if (!_vScroll.Visible) return;
+            if (_slots.Count == 0) return;
+            StopSmoothScroll();
             UpdateScrollbars();
-            int maxVal = MaxScrollY;
-            _suppressScrollEvent = true;
-            _vScroll.Value = Math.Max(0, Math.Min(maxVal, _vScroll.Maximum));
-            _suppressScrollEvent = false;
-            _canvas.ScrollY = maxVal;
-            RenderVisibleTilesSync();
-            _canvas.Invalidate();
+            long maxVal = MaxScrollYLong;
+            _scrollDir = 1;
+            _canvas.ScrollYLong = maxVal;
+            if (_vScroll.Visible) { _suppressScrollEvent = true; _vScroll.Value = DocYToVScrollValue(maxVal); _suppressScrollEvent = false; }
+            SyncCurrentPageFromScroll();
             EnsureVisibleTilesAndPrefetch();
+            _canvas.Invalidate();
         }
 
         private void PromptOpenPdf()
@@ -3793,17 +4592,13 @@ namespace PdfSplitApp
                     if (done < total && now - lastTick < 100) return;
                     lastTick = now;
                     if (IsDisposed) return;
-                    try
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            if (!IsDisposed && _processing)
-                                SetStatus(string.Format(CultureInfo.InvariantCulture,
-                                    "Optimizing PDF images for fast viewing ({0}/{1})...", done, total),
-                                    Color.FromArgb(29, 78, 216));
-                        }));
-                    }
-                    catch { }
+                        if (!IsDisposed && _processing)
+                            SetStatus(string.Format(CultureInfo.InvariantCulture,
+                                "Optimizing PDF images for fast viewing ({0}/{1})...", done, total),
+                                Color.FromArgb(29, 78, 216));
+                    });
                 };
 
                 ThreadPool.QueueUserWorkItem(_ =>
@@ -3820,30 +4615,32 @@ namespace PdfSplitApp
                     }
                     catch (Exception ex)
                     {
-                        newDocs = null; newPages = null; errors = null; nextId = 1; firstValidPath = null;
+                        newDocs = null; newPages = null; errors = null; nextId = Volatile.Read(ref _docIdSeq) + 1; firstValidPath = null;
                         fatal = ex;
                     }
-                    if (!IsDisposed)
+                    if (IsDisposed || !IsHandleCreated)
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            Cursor = Cursors.Default;
-                            if (IsDisposed)
-                            {
-                                if (newDocs != null) foreach (var d in newDocs) d.Dispose();
-                                return;
-                            }
-                            if (fatal != null)
-                            {
-                                MessageBox.Show(this, "File open nahi ho saki:\n\n" + fatal.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                SetStatus("Open failed", Color.FromArgb(185, 28, 28));
-                                UpdateUiState();
-                                return;
-                            }
-                            ApplyOpenedDocument(pathCopy.Length, newDocs, newPages, errors, nextId, firstValidPath);
-                        }));
+                        if (newDocs != null) foreach (var d in newDocs) d.Dispose();
+                        return;
                     }
+                    SafeBeginInvoke(() =>
+                    {
+                        _processing = false;
+                        Cursor = Cursors.Default;
+                        if (IsDisposed)
+                        {
+                            if (newDocs != null) foreach (var d in newDocs) d.Dispose();
+                            return;
+                        }
+                        if (fatal != null)
+                        {
+                            MessageBox.Show(this, "File open nahi ho saki:\n\n" + fatal.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            SetStatus("Open failed", Color.FromArgb(185, 28, 28));
+                            UpdateUiState();
+                            return;
+                        }
+                        ApplyOpenedDocument(pathCopy.Length, newDocs, newPages, errors, nextId, firstValidPath);
+                    });
                 });
                 return;
             }
@@ -3879,7 +4676,7 @@ namespace PdfSplitApp
             newDocs = new List<SourceDocument>();
             newPages = new List<LoadedPage>();
             errors = new List<string>();
-            nextId = 1;
+            nextId = Volatile.Read(ref _docIdSeq) + 1;
             firstValidPath = null;
 
             foreach (string path in paths)
@@ -3890,7 +4687,9 @@ namespace PdfSplitApp
                     if (path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
                     {
                         List<PdfPageInfo> pList;
-                        var sd = LoadPdfSourceDoc(path, nextId++, out pList, onOptimizeProgress);
+                        int docId = Interlocked.Increment(ref _docIdSeq);
+                        nextId = docId + 1;
+                        var sd = LoadPdfSourceDoc(path, docId, out pList, onOptimizeProgress);
                         newDocs.Add(sd);
                         for (int i = 0; i < pList.Count; i++)
                         {
@@ -3907,7 +4706,9 @@ namespace PdfSplitApp
                     }
                     else
                     {
-                        var sd = LoadImageSourceDoc(path, nextId++);
+                        int docId = Interlocked.Increment(ref _docIdSeq);
+                        nextId = docId + 1;
+                        var sd = LoadImageSourceDoc(path, docId);
                         newDocs.Add(sd);
                         var info = MakeImagePdfPageInfo(sd, newPages.Count);
                         newPages.Add(new LoadedPage
@@ -3974,7 +4775,8 @@ namespace PdfSplitApp
                 _inputPdfPath = firstValidPath;
                 _outputDir = Path.GetDirectoryName(firstValidPath);
                 _currentPage = 0;
-                _pageStates.Clear();
+                DisposeAllStateImages();
+                lock (_pageStates) { _pageStates.Clear(); }
                 _undoStacks.Clear();
                 _redoStacks.Clear();
                 _customOrder.Clear();
@@ -3997,7 +4799,7 @@ namespace PdfSplitApp
                 if (_gridMode && !openGrid) SetGridMode(false);
                 else if (!_gridMode && openGrid) SetGridMode(true);
                 else if (_gridMode) RebuildGridCards(true);
-                else ShowCurrentPage(true);
+                else RebuildDocumentLayout(true);
 
                 if (_gridMode) _gridCanvas.Focus(); else _canvas.Focus();
 
@@ -4041,6 +4843,33 @@ namespace PdfSplitApp
             AddExternalFilesAsync(files, insertBeforeIdx, false);
         }
 
+        private void DisposeAllStateImages()
+        {
+            var seenImgs = new HashSet<ImageAnnotation>();
+            var seenBmps = new HashSet<Bitmap>();
+            Action<PageEditState> collect = st =>
+            {
+                if (st == null || st.Annotations == null || st.Annotations.Images == null) return;
+                for (int i = 0; i < st.Annotations.Images.Count; i++)
+                {
+                    var im = st.Annotations.Images[i];
+                    if (im == null || !seenImgs.Add(im)) continue;
+                    im.InvalidateCache();
+                    if (im.RawBitmap != null && seenBmps.Add(im.RawBitmap))
+                    {
+                        try { im.RawBitmap.Dispose(); } catch { }
+                        im.RawBitmap = null;
+                    }
+                }
+            };
+            lock (_pageStates)
+            {
+                foreach (var kv in _pageStates) collect(kv.Value);
+            }
+            foreach (var kv in _undoStacks) foreach (var st in kv.Value) collect(st);
+            foreach (var kv in _redoStacks) foreach (var st in kv.Value) collect(st);
+        }
+
         private void AddExternalFilesAsync(string[] paths, int insertBeforeIdx, bool switchToGrid)
         {
             if (_processing || paths == null || paths.Length == 0) return;
@@ -4056,7 +4885,6 @@ namespace PdfSplitApp
             SetStatus("Adding " + paths.Length + " file(s)...", Color.FromArgb(29, 78, 216));
             UpdateUiState();
 
-            int startDocId = _nextDocId;
             string[] fileCopy = (string[])paths.Clone();
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -4064,7 +4892,6 @@ namespace PdfSplitApp
                 var addedDocs = new List<SourceDocument>();
                 var addedPages = new List<LoadedPage>();
                 var errors = new List<string>();
-                int curId = startDocId;
 
                 for (int f = 0; f < fileCopy.Length; f++)
                 {
@@ -4073,11 +4900,11 @@ namespace PdfSplitApp
                     {
                         string fname = Path.GetFileName(fp);
                         int step = f + 1;
-                        BeginInvoke((Action)(() =>
+                        SafeBeginInvoke(() =>
                         {
                             if (!IsDisposed)
                                 SetStatus(string.Format("Adding {0}/{1}: {2}...", step, fileCopy.Length, fname), Color.FromArgb(29, 78, 216));
-                        }));
+                        });
                     }
 
                     try
@@ -4085,7 +4912,8 @@ namespace PdfSplitApp
                         if (fp.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
                         {
                             List<PdfPageInfo> pList;
-                            var sd = LoadPdfSourceDoc(fp, curId++, out pList);
+                            int docId = Interlocked.Increment(ref _docIdSeq);
+                            var sd = LoadPdfSourceDoc(fp, docId, out pList);
                             addedDocs.Add(sd);
                             for (int i = 0; i < pList.Count; i++)
                             {
@@ -4101,7 +4929,8 @@ namespace PdfSplitApp
                         }
                         else if (PageGridCanvas.IsSupportedExternalFile(fp))
                         {
-                            var sd = LoadImageSourceDoc(fp, curId++);
+                            int docId = Interlocked.Increment(ref _docIdSeq);
+                            var sd = LoadImageSourceDoc(fp, docId);
                             addedDocs.Add(sd);
                             addedPages.Add(new LoadedPage
                             {
@@ -4127,29 +4956,32 @@ namespace PdfSplitApp
                     }
                 }
 
-                if (!IsDisposed)
+                if (IsDisposed || !IsHandleCreated)
                 {
-                    BeginInvoke((Action)(() =>
+                    foreach (var d in addedDocs) d.Dispose();
+                    return;
+                }
+                SafeBeginInvoke(() =>
+                {
+                    _processing = false;
+                    Cursor = Cursors.Default;
+                    if (IsDisposed)
                     {
-                        _processing = false;
-                        Cursor = Cursors.Default;
-                        if (IsDisposed)
-                        {
-                            foreach (var d in addedDocs) d.Dispose();
-                            return;
-                        }
+                        foreach (var d in addedDocs) d.Dispose();
+                        return;
+                    }
 
-                        if (addedPages.Count > 0)
+                    if (addedPages.Count > 0)
+                    {
+                        SyncCustomOrder();
+                        _gridUndo.Push(new GridHistoryItem
                         {
-                            SyncCustomOrder();
-                            _gridUndo.Push(new GridHistoryItem
-                            {
-                                IsOrderChange = true,
-                                OrderSnapshot = new List<PageSliceKey>(_customOrder)
-                            });
-                            _gridRedo.Clear();
+                            IsOrderChange = true,
+                            OrderSnapshot = new List<PageSliceKey>(_customOrder)
+                        });
+                        _gridRedo.Clear();
 
-                            _nextDocId = Math.Max(_nextDocId, curId);
+                        _nextDocId = Math.Max(_nextDocId, Volatile.Read(ref _docIdSeq) + 1);
                             foreach (var sd in addedDocs)
                             {
                                 _sourceDocs[sd.DocId] = sd;
@@ -4199,8 +5031,7 @@ namespace PdfSplitApp
                             MessageBox.Show(this, "Kuch files add nahi ho saki:\n\n" + string.Join("\n", errors.ToArray()),
                                 "Skipped Files", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         }
-                    }));
-                }
+                    });
             });
         }
 
@@ -4330,6 +5161,7 @@ namespace PdfSplitApp
 
         private CachedTiledDoc GetOrBuildTiledDoc(int pageIndex)
         {
+            int gen = Volatile.Read(ref _loadGeneration);
             if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return null;
             int docId;
             int localPage;
@@ -4337,7 +5169,7 @@ namespace PdfSplitApp
             string tkey;
             lock (_winrtLock)
             {
-                if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return null;
+                if (gen != Volatile.Read(ref _loadGeneration) || pageIndex < 0 || pageIndex >= _loadedPages.Count) return null;
                 var lp = _loadedPages[pageIndex];
                 if (lp.IsImage) return null;
                 SourceDocument sd;
@@ -4355,6 +5187,7 @@ namespace PdfSplitApp
 
             lock (_tiledBuildLock)
             {
+                if (gen != Volatile.Read(ref _loadGeneration)) return null;
                 lock (_tiledCacheLock)
                 {
                     CachedTiledDoc hit2;
@@ -4378,7 +5211,7 @@ namespace PdfSplitApp
                 var entry = new CachedTiledDoc { Doc = vdoc, BackingStream = ras, Ranges = ranges };
                 lock (_winrtLock)
                 {
-                    if (!_sourceDocs.ContainsKey(docId))
+                    if (gen != Volatile.Read(ref _loadGeneration) || !_sourceDocs.ContainsKey(docId))
                     {
                         entry.Dispose();
                         return null;
@@ -4555,15 +5388,448 @@ namespace PdfSplitApp
             return src;
         }
 
+        private const int PAGE_GAP_PX = 14;
+        private const int DOC_PAD_TOP = 16;
+        private const int DOC_PAD_BOT = 20;
+        private const int DOC_PAD_SIDE = 24;
+
         private void ResetTileWorkerForNewGeneration()
         {
             Interlocked.Increment(ref _loadGeneration);
             lock (_cacheLock)
             {
                 _tileFailed.Clear();
+                _tiledBuildFailed.Clear();
                 _tileWorkerRunning = false;
                 _tileWorkerToken++;
+                Monitor.PulseAll(_cacheLock);
             }
+        }
+
+        private PageRenderSource BuildFastPageSource(int pageIndex, int pxW)
+        {
+            var lp = _loadedPages[pageIndex];
+            var pInfo = lp.Info;
+            var src = new PageRenderSource { PixelWidth = pxW };
+            SourceDocument sd;
+            if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd)) return src;
+            double scale = pxW / Math.Max(1.0, pInfo.VisualWidthPts);
+            int hPx = Math.Max(1, (int)Math.Round(pInfo.VisualHeightPts * scale));
+
+            if (lp.IsImage)
+            {
+                src.IsVirtualTiled = false;
+                src.Doc = null;
+                src.Tiles.Add(new TileDef
+                {
+                    TileIndex = 0,
+                    DocPageIndex = 0,
+                    YTopPts = 0,
+                    YBotPts = pInfo.VisualHeightPts,
+                    TopPx = 0,
+                    HeightPx = hPx
+                });
+                src.TotalPixelHeight = hPx;
+                return src;
+            }
+
+            if (pInfo.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS)
+            {
+                // Non-blocking: return cached tiled doc immediately if warm, otherwise worker builds it off UI thread!
+                string tkey = lp.SourceDocId + ":" + lp.LocalPageIndex;
+                CachedTiledDoc tiled = null;
+                lock (_tiledCacheLock) { _tiledDocCache.TryGetValue(tkey, out tiled); }
+                if (tiled != null)
+                {
+                    src.IsVirtualTiled = true;
+                    src.OwnsBackingStream = false;
+                    src.BackingStream = tiled.BackingStream;
+                    src.Doc = tiled.Doc;
+                    int curTop = 0;
+                    for (int i = 0; i < tiled.Ranges.Count; i++)
+                    {
+                        double y0 = tiled.Ranges[i][0];
+                        double y1 = tiled.Ranges[i][1];
+                        int thPx = Math.Max(1, (int)Math.Round((y1 - y0) * scale));
+                        src.Tiles.Add(new TileDef
+                        {
+                            TileIndex = i,
+                            DocPageIndex = (uint)i,
+                            YTopPts = y0,
+                            YBotPts = y1,
+                            TopPx = curTop,
+                            HeightPx = thPx
+                        });
+                        curTop += thPx;
+                    }
+                    src.TotalPixelHeight = Math.Max(1, curTop);
+                    return src;
+                }
+                return null;
+            }
+
+            src.IsVirtualTiled = false;
+            src.Doc = sd.WinrtDoc;
+            src.Tiles.Add(new TileDef
+            {
+                TileIndex = 0,
+                DocPageIndex = (uint)lp.LocalPageIndex,
+                YTopPts = 0,
+                YBotPts = pInfo.VisualHeightPts,
+                TopPx = 0,
+                HeightPx = hPx
+            });
+            src.TotalPixelHeight = hPx;
+            return src;
+        }
+
+        private void RebuildDocumentLayout(bool resetScroll)
+        {
+            StopSmoothScroll();
+            if (_loadedPages.Count == 0)
+            {
+                _slots.Clear();
+                _totalContentHeight = 0;
+                _contentWidth = 0;
+                lock (_cacheLock) { _workerSlotsSnap = new List<WorkerSlotSnap>(); }
+                _canvas.SetDocumentLayout(_slots, 0, 0, 0);
+                UpdateScrollbars();
+                UpdateUiState();
+                return;
+            }
+
+            if (_currentPage < 0) _currentPage = 0;
+            if (_currentPage >= _loadedPages.Count) _currentPage = _loadedPages.Count - 1;
+
+            ResetTileWorkerForNewGeneration();
+            foreach (var oldSlot in _slots)
+            {
+                if (oldSlot.Source != null) oldSlot.Source.Dispose();
+            }
+            _slots.Clear();
+
+            int availW = Math.Max(320, _canvas.ClientSize.Width - 52);
+            if (_fitWidth)
+            {
+                double refPw = Math.Max(1.0, _loadedPages[_currentPage].Info.VisualWidthPts);
+                int refW = Math.Min(1800, Math.Max(320, availW));
+                refW = ((refW + 4) / 8) * 8;
+                _zoomScale = refW / refPw;
+            }
+            UpdateZoomLabel();
+
+            long y = DOC_PAD_TOP;
+            int maxW = 0;
+            for (int i = 0; i < _loadedPages.Count; i++)
+            {
+                var lp = _loadedPages[i];
+                double pw = Math.Max(1.0, lp.Info.VisualWidthPts);
+                double ph = Math.Max(1.0, lp.Info.VisualHeightPts);
+                int pxW;
+                if (_fitWidth)
+                {
+                    pxW = Math.Min(1800, Math.Max(320, availW));
+                    pxW = ((pxW + 4) / 8) * 8;
+                }
+                else
+                {
+                    pxW = (int)Math.Round(pw * _zoomScale);
+                    pxW = Math.Min(2600, Math.Max(220, pxW));
+                    pxW = ((pxW + 4) / 8) * 8;
+                }
+
+                double scale = pxW / pw;
+                bool isTall = !lp.IsImage && ph > TALL_PAGE_THRESHOLD_PTS;
+                PageRenderSource src = BuildFastPageSource(i, pxW);
+                int hPx = src != null ? src.TotalPixelHeight : Math.Max(1, (int)Math.Round(ph * scale));
+
+                var slot = new PageLayoutSlot
+                {
+                    PageIndex = i,
+                    SourceDocId = lp.SourceDocId,
+                    LocalPageIndex = lp.LocalPageIndex,
+                    IsImage = lp.IsImage,
+                    IsTall = isTall,
+                    PdfW = pw,
+                    PdfH = ph,
+                    WidthPx = pxW,
+                    HeightPx = hPx,
+                    TopPx = y,
+                    Source = src
+                };
+                _slots.Add(slot);
+                if (pxW > maxW) maxW = pxW;
+                y += hPx;
+                if (i < _loadedPages.Count - 1) y += PAGE_GAP_PX;
+            }
+            y += DOC_PAD_BOT;
+
+            _totalContentHeight = y;
+            _contentWidth = maxW + DOC_PAD_SIDE * 2;
+            PushWorkerSlotsSnapshot();
+
+            _canvas.SetDocumentLayout(_slots, _contentWidth, _totalContentHeight, _currentPage);
+            if (resetScroll)
+            {
+                _canvas.ScrollX = 0;
+                _canvas.ScrollYLong = (_currentPage > 0 && _currentPage < _slots.Count)
+                    ? Math.Max(0L, _slots[_currentPage].TopPx - DOC_PAD_TOP)
+                    : 0L;
+            }
+            UpdateScrollbars();
+            RenderVisibleTilesSync();
+            SyncCurrentPageFromScroll();
+            UpdateUiState();
+            EnsureVisibleTilesAndPrefetch();
+            _canvas.Invalidate();
+        }
+
+        private void RelayoutDocument(bool preserveAnchor)
+        {
+            if (_loadedPages.Count == 0 || _slots.Count != _loadedPages.Count)
+            {
+                RebuildDocumentLayout(false);
+                return;
+            }
+            StopSmoothScroll();
+
+            int anchorPage = _currentPage;
+            double anchorRatio = 0.0;
+            int oldViewCenterOffset = 0;
+            if (preserveAnchor && _slots.Count > 0)
+            {
+                long anchorDocY = _canvas.ScrollYLong + Math.Max(0, _canvas.ClientSize.Height / 3);
+                anchorPage = FindSlotIndexAtDocY(anchorDocY);
+                var oldS = _slots[anchorPage];
+                anchorRatio = oldS.HeightPx > 0 ? Math.Max(0.0, Math.Min(1.0, (anchorDocY - oldS.TopPx) / (double)oldS.HeightPx)) : 0.0;
+                oldViewCenterOffset = Math.Max(0, _canvas.ClientSize.Height / 3);
+            }
+
+            int availW = Math.Max(320, _canvas.ClientSize.Width - 52);
+            if (_fitWidth)
+            {
+                double refPw = Math.Max(1.0, _loadedPages[Math.Max(0, anchorPage)].Info.VisualWidthPts);
+                int refW = Math.Min(1800, Math.Max(320, availW));
+                refW = ((refW + 4) / 8) * 8;
+                _zoomScale = refW / refPw;
+            }
+            UpdateZoomLabel();
+
+            bool anyWidthChanged = false;
+            var newWidths = new int[_slots.Count];
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                var slot = _slots[i];
+                int newW;
+                if (_fitWidth)
+                {
+                    newW = Math.Min(1800, Math.Max(320, availW));
+                    newW = ((newW + 4) / 8) * 8;
+                }
+                else
+                {
+                    newW = (int)Math.Round(slot.PdfW * _zoomScale);
+                    newW = Math.Min(2600, Math.Max(220, newW));
+                    newW = ((newW + 4) / 8) * 8;
+                }
+                newWidths[i] = newW;
+                if (newW != slot.WidthPx) anyWidthChanged = true;
+            }
+
+            // Reset worker generation BEFORE mutating TileDef/slot geometries so background worker never races live lists!
+            if (anyWidthChanged) ResetTileWorkerForNewGeneration();
+
+            long y = DOC_PAD_TOP;
+            int maxW = 0;
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                var slot = _slots[i];
+                int newW = newWidths[i];
+                double scale = newW / Math.Max(1.0, slot.PdfW);
+                slot.WidthPx = newW;
+                slot.TopPx = y;
+
+                if (slot.Source != null)
+                {
+                    slot.Source.PixelWidth = newW;
+                    int curTop = 0;
+                    for (int ti = 0; ti < slot.Source.Tiles.Count; ti++)
+                    {
+                        var t = slot.Source.Tiles[ti];
+                        t.TopPx = curTop;
+                        t.HeightPx = Math.Max(1, (int)Math.Round((t.YBotPts - t.YTopPts) * scale));
+                        curTop += t.HeightPx;
+                    }
+                    slot.Source.TotalPixelHeight = Math.Max(1, curTop);
+                    slot.HeightPx = slot.Source.TotalPixelHeight;
+                }
+                else
+                {
+                    slot.HeightPx = Math.Max(1, (int)Math.Round(slot.PdfH * scale));
+                }
+
+                if (newW > maxW) maxW = newW;
+                y += slot.HeightPx;
+                if (i < _slots.Count - 1) y += PAGE_GAP_PX;
+            }
+            y += DOC_PAD_BOT;
+
+            _totalContentHeight = y;
+            _contentWidth = maxW + DOC_PAD_SIDE * 2;
+            PushWorkerSlotsSnapshot();
+
+            _canvas.UpdateDocumentLayoutMetrics(_contentWidth, _totalContentHeight);
+            if (preserveAnchor && anchorPage >= 0 && anchorPage < _slots.Count)
+            {
+                var ns = _slots[anchorPage];
+                long newDocY = ns.TopPx + (long)Math.Round(anchorRatio * ns.HeightPx) - oldViewCenterOffset;
+                _canvas.ScrollYLong = Math.Max(0L, Math.Min(MaxScrollYLong, newDocY));
+            }
+            UpdateScrollbars();
+            SyncCurrentPageFromScroll();
+            EnsureVisibleTilesAndPrefetch();
+            _canvas.Invalidate();
+        }
+
+        private void PushWorkerSlotsSnapshot()
+        {
+            var snap = new List<WorkerSlotSnap>(_slots.Count);
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                var s = _slots[i];
+                PageRenderSource srcSnap = null;
+                if (s.Source != null)
+                {
+                    var clonedTiles = new List<TileDef>(s.Source.Tiles.Count);
+                    for (int ti = 0; ti < s.Source.Tiles.Count; ti++)
+                    {
+                        var t = s.Source.Tiles[ti];
+                        clonedTiles.Add(new TileDef
+                        {
+                            TileIndex = t.TileIndex,
+                            DocPageIndex = t.DocPageIndex,
+                            YTopPts = t.YTopPts,
+                            YBotPts = t.YBotPts,
+                            TopPx = t.TopPx,
+                            HeightPx = t.HeightPx
+                        });
+                    }
+                    srcSnap = new PageRenderSource
+                    {
+                        Doc = s.Source.Doc,
+                        IsVirtualTiled = s.Source.IsVirtualTiled,
+                        OwnsBackingStream = false,
+                        Tiles = clonedTiles,
+                        PixelWidth = s.Source.PixelWidth,
+                        TotalPixelHeight = s.Source.TotalPixelHeight
+                    };
+                }
+                snap.Add(new WorkerSlotSnap
+                {
+                    PageIndex = s.PageIndex,
+                    SourceDocId = s.SourceDocId,
+                    LocalPageIndex = s.LocalPageIndex,
+                    IsImage = s.IsImage,
+                    IsTall = s.IsTall,
+                    PdfW = s.PdfW,
+                    PdfH = s.PdfH,
+                    WidthPx = s.WidthPx,
+                    HeightPx = s.HeightPx,
+                    TopPx = s.TopPx,
+                    Source = srcSnap,
+                    TiledBuildFailed = s.TiledBuildFailed
+                });
+            }
+            lock (_cacheLock)
+            {
+                _workerSlotsSnap = snap;
+                Monitor.PulseAll(_cacheLock);
+            }
+        }
+
+        private int FindSlotIndexAtDocY(long docY)
+        {
+            int n = _slots.Count;
+            if (n == 0) return -1;
+            int lo = 0, hi = n - 1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                var s = _slots[mid];
+                if (docY < s.TopPx) hi = mid - 1;
+                else if (docY > s.BottomPx + PAGE_GAP_PX) lo = mid + 1;
+                else return mid;
+            }
+            return Math.Max(0, Math.Min(n - 1, lo));
+        }
+
+        private void SyncCurrentPageFromScroll()
+        {
+            if (_slots.Count == 0) return;
+            long viewTop = _canvas.ScrollYLong;
+            long vh = Math.Max(1, _canvas.ClientSize.Height);
+            long viewBot = viewTop + vh;
+            int first = Math.Max(0, FindSlotIndexAtDocY(viewTop) - 1);
+            int bestPage = Math.Max(0, Math.Min(_slots.Count - 1, _currentPage));
+            long bestOverlap = -1;
+            long center = viewTop + (vh >> 1);
+            long bestCenterDist = long.MaxValue;
+
+            for (int i = first; i < _slots.Count; i++)
+            {
+                var s = _slots[i];
+                if (s.TopPx > viewBot) break;
+                long ovTop = Math.Max(viewTop, s.TopPx);
+                long ovBot = Math.Min(viewBot, s.BottomPx);
+                long ov = Math.Max(0L, ovBot - ovTop);
+                long cDist = Math.Abs(((s.TopPx + s.BottomPx) >> 1) - center);
+                if (ov > bestOverlap || (ov == bestOverlap && cDist < bestCenterDist))
+                {
+                    bestOverlap = ov;
+                    bestCenterDist = cDist;
+                    bestPage = s.PageIndex;
+                }
+            }
+
+            if (bestPage != _currentPage)
+            {
+                _currentPage = bestPage;
+                UpdateUiState();
+            }
+        }
+
+        private void ScrollToPage(int pageIndex, double initialScrollRatio, bool preserveEditSelection)
+        {
+            if (_loadedPages.Count == 0) return;
+            if (_slots.Count != _loadedPages.Count)
+            {
+                _currentPage = Math.Max(0, Math.Min(_loadedPages.Count - 1, pageIndex));
+                RebuildDocumentLayout(true);
+                if (initialScrollRatio > 0.0)
+                    ScrollToPage(_currentPage, initialScrollRatio, preserveEditSelection);
+                return;
+            }
+
+            int target = Math.Max(0, Math.Min(_slots.Count - 1, pageIndex));
+            StopSmoothScroll();
+            _scrollDir = target >= _currentPage ? 1 : -1;
+            _currentPage = target;
+            var slot = _slots[target];
+            long targetY = Math.Max(0L, slot.TopPx - DOC_PAD_TOP + (long)Math.Round(initialScrollRatio * slot.HeightPx));
+            long maxY = MaxScrollYLong;
+            if (targetY > maxY) targetY = maxY;
+            _canvas.ScrollYLong = targetY;
+            if (!preserveEditSelection)
+                _canvas.SwitchEditPage(target);
+            if (_vScroll.Visible)
+            {
+                _suppressScrollEvent = true;
+                _vScroll.Value = DocYToVScrollValue(targetY);
+                _suppressScrollEvent = false;
+            }
+            UpdateUiState();
+            EnsureVisibleTilesAndPrefetch();
+            _canvas.Invalidate();
         }
 
         private void ShowCurrentPage(bool resetScroll)
@@ -4575,84 +5841,19 @@ namespace PdfSplitApp
         {
             if (_currentPage < 0 || _currentPage >= _loadedPages.Count)
             {
-                if (_currentSource != null) { _currentSource.Dispose(); _currentSource = null; }
-                _canvas.SetPageState(null, 0, 0, 0, 0, 0, new PageEditState());
-                UpdateUiState();
+                RebuildDocumentLayout(true);
                 return;
             }
-
-            ResetTileWorkerForNewGeneration();
-            int pno = _currentPage;
-            int pxW = ComputeTargetPixelWidth(pno);
-            UpdateZoomLabel();
-
-            var pInfo = _loadedPages[pno].Info;
-            var st = GetOrCreateState(pno);
-
-            PageRenderSource newSrc = BuildPageSource(pno, pxW);
-            var oldSrc = _currentSource;
-            _currentSource = newSrc;
-            if (oldSrc != null) oldSrc.Dispose();
-
-            if (resetScroll)
+            if (_slots.Count != _loadedPages.Count)
+                RebuildDocumentLayout(true);
+            else if (resetScroll)
+                ScrollToPage(_currentPage, initialScrollRatio, false);
+            else
             {
-                _canvas.ScrollX = 0;
-                _canvas.ScrollY = 0;
+                EnsureVisibleTilesAndPrefetch();
+                _canvas.Invalidate();
+                UpdateUiState();
             }
-
-            _canvas.SetPageState(newSrc, pno, pInfo.VisualWidthPts, pInfo.VisualHeightPts, newSrc.PixelWidth, newSrc.TotalPixelHeight, st);
-            UpdateScrollbars();
-
-            if (resetScroll)
-            {
-                _canvas.ScrollX = 0;
-                int targetSy = 0;
-                if (initialScrollRatio > 0.0 && _canvas.ContentHeight > _canvas.ClientSize.Height)
-                    targetSy = Math.Max(0, Math.Min(MaxScrollY, (int)Math.Round(initialScrollRatio * _canvas.ContentHeight)));
-                _canvas.ScrollY = targetSy;
-                if (_vScroll.Visible) { _suppressScrollEvent = true; _vScroll.Value = Math.Max(0, Math.Min(_vScroll.Maximum, targetSy)); _suppressScrollEvent = false; }
-                if (_hScroll.Visible) { _suppressScrollEvent = true; _hScroll.Value = 0; _suppressScrollEvent = false; }
-            }
-
-            RenderVisibleTilesSync();
-            _canvas.Invalidate();
-            UpdateUiState();
-            EnsureVisibleTilesAndPrefetch();
-        }
-
-        private void RelayoutCurrentPage(bool preserveAnchor)
-        {
-            if (_currentPage < 0 || _currentPage >= _loadedPages.Count || _currentSource == null) return;
-            int pno = _currentPage;
-            int newW = ComputeTargetPixelWidth(pno);
-            UpdateZoomLabel();
-
-            if (newW == _currentSource.PixelWidth) return;
-
-            double anchorRatio = 0;
-            if (preserveAnchor && _currentSource.TotalPixelHeight > 0)
-                anchorRatio = Math.Max(0.0, Math.Min(1.0, _canvas.ScrollY / (double)_currentSource.TotalPixelHeight));
-
-            ResetTileWorkerForNewGeneration();
-            var pInfo = _loadedPages[pno].Info;
-            double scale = newW / Math.Max(1.0, pInfo.VisualWidthPts);
-
-            _currentSource.PixelWidth = newW;
-            int curTop = 0;
-            foreach (var t in _currentSource.Tiles)
-            {
-                t.TopPx = curTop;
-                t.HeightPx = Math.Max(1, (int)Math.Round((t.YBotPts - t.YTopPts) * scale));
-                curTop += t.HeightPx;
-            }
-            _currentSource.TotalPixelHeight = Math.Max(1, curTop);
-
-            _canvas.UpdateGeometry(newW, _currentSource.TotalPixelHeight);
-            if (preserveAnchor)
-                _canvas.ScrollY = (int)Math.Round(anchorRatio * _currentSource.TotalPixelHeight);
-            UpdateScrollbars();
-            EnsureVisibleTilesAndPrefetch();
-            _canvas.Invalidate();
         }
 
         private void UpdateZoomLabel()
@@ -4660,16 +5861,23 @@ namespace PdfSplitApp
             _btnZoomFit.Text = _fitWidth ? "Fit" : ((int)Math.Round(_zoomScale / (96.0 / 72.0) * 100.0)).ToString(CultureInfo.InvariantCulture) + "%";
         }
 
+        private string TileBaseKey(int pageIndex, int tileIndex)
+        {
+            if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return pageIndex + ":" + tileIndex;
+            var lp = _loadedPages[pageIndex];
+            return lp.SourceDocId + ":" + lp.LocalPageIndex + ":" + tileIndex;
+        }
+
         private string TileCacheKey(int pageIndex, int tileIndex, int pxW)
         {
-            if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return pageIndex + ":" + tileIndex + "@" + pxW;
-            var lp = _loadedPages[pageIndex];
-            return lp.SourceDocId + ":" + lp.LocalPageIndex + ":" + tileIndex + "@" + pxW;
+            return TileBaseKey(pageIndex, tileIndex) + "@" + pxW;
         }
 
         private bool DrawCachedTileLocked(int pageIndex, TileDef tile, int pxW, Action<Bitmap> drawAction)
         {
-            string key = TileCacheKey(pageIndex, tile.TileIndex, pxW);
+            if (pageIndex < 0 || pageIndex >= _loadedPages.Count) return false;
+            string baseKey = TileBaseKey(pageIndex, tile.TileIndex);
+            string key = baseKey + "@" + pxW;
             lock (_cacheLock)
             {
                 Bitmap bmp;
@@ -4679,49 +5887,85 @@ namespace PdfSplitApp
                     drawAction(bmp);
                     return true;
                 }
-                EnsureTileWorkerLocked(_currentSource, pageIndex, pxW, Volatile.Read(ref _loadGeneration));
+                // Tier-1 O(1) cross-zoom fallback (zero blank flash during zoom!)
+                string altKey;
+                if (_lastGoodKeyByTile.TryGetValue(baseKey, out altKey) && _bmpCache.TryGetValue(altKey, out bmp))
+                {
+                    TouchLru(altKey);
+                    drawAction(bmp);
+                    return true;
+                }
+            }
+
+            // Tier-2 thumbnail cache fallback for instant scroll preview before high-res lands
+            if (tile.TileIndex == 0 && pageIndex >= 0 && pageIndex < _loadedPages.Count)
+            {
+                var lp = _loadedPages[pageIndex];
+                if (!lp.IsImage && lp.Info.VisualHeightPts <= TALL_PAGE_THRESHOLD_PTS)
+                {
+                    string thumbKey = MakeThumbKey(lp, 0, 0.0, lp.Info.VisualHeightPts, new CropInsets());
+                    lock (_thumbLock)
+                    {
+                        Bitmap tb;
+                        if (_thumbCache.TryGetValue(thumbKey, out tb) && tb != null)
+                        {
+                            drawAction(tb);
+                            return true;
+                        }
+                    }
+                }
             }
             return false;
         }
 
         private void RenderVisibleTilesSync()
         {
-            var src = _currentSource;
-            if (src == null) return;
-            int pno = _currentPage;
-            int pxW = src.PixelWidth;
-            int viewTop = Math.Max(0, _canvas.ScrollY - 18);
-            int viewBot = viewTop + Math.Max(200, _canvas.ClientSize.Height + 36);
-
-            foreach (var t in src.Tiles)
+            if (_slots.Count == 0) return;
+            long viewTop = Math.Max(0L, _canvas.ScrollYLong - 24);
+            long viewBot = viewTop + Math.Max(200, _canvas.ClientSize.Height + 48);
+            int first = Math.Max(0, FindSlotIndexAtDocY(viewTop));
+            for (int i = first; i < _slots.Count; i++)
             {
-                if (t.TopPx + t.HeightPx < viewTop || t.TopPx > viewBot) continue;
-                string key = TileCacheKey(pno, t.TileIndex, pxW);
-                lock (_cacheLock)
+                var slot = _slots[i];
+                if (slot.TopPx > viewBot) break;
+                if (slot.Source == null) continue;
+                int pxW = slot.WidthPx;
+                int pno = slot.PageIndex;
+                for (int ti = 0; ti < slot.Source.Tiles.Count; ti++)
                 {
-                    if (_bmpCache.ContainsKey(key)) continue;
+                    var t = slot.Source.Tiles[ti];
+                    long tTop = slot.TopPx + t.TopPx;
+                    long tBot = tTop + t.HeightPx;
+                    if (tBot < viewTop || tTop > viewBot) continue;
+                    string baseKey = TileBaseKey(pno, t.TileIndex);
+                    string key = baseKey + "@" + pxW;
+                    lock (_cacheLock)
+                    {
+                        if (_bmpCache.ContainsKey(key)) continue;
+                    }
+                    try
+                    {
+                        Bitmap bmp = RenderTileFast(slot.Source, pno, t, pxW, true);
+                        if (bmp != null) StoreInCache(key, baseKey, bmp);
+                    }
+                    catch { }
+                    // Cap synchronous first-paint work to 1 page so initial open feels instant!
+                    return;
                 }
-                try
-                {
-                    Bitmap bmp = RenderTileFast(src, pno, t, pxW, true);
-                    if (bmp != null) StoreInCache(key, bmp);
-                }
-                catch { }
             }
         }
 
         private void EnsureVisibleTilesAndPrefetch()
         {
-            var src = _currentSource;
-            if (src == null) return;
-            int pno = _currentPage;
-            int pxW = src.PixelWidth;
+            if (_slots.Count == 0 || _gridMode || _pauseBgPrefetch || IsDisposed) return;
             int gen = Volatile.Read(ref _loadGeneration);
-            int vh = Math.Max(300, _canvas.ClientSize.Height);
-            int viewTop = Math.Max(0, _canvas.ScrollY - 24);
-            int viewBot = viewTop + vh + 48;
-            int prefTop = Math.Max(0, viewTop - vh * 2);
-            int prefBot = viewBot + vh * 2;
+            long vh = Math.Max(360, _canvas.ClientSize.Height);
+            long viewTop = Math.Max(0L, _canvas.ScrollYLong - 24);
+            long viewBot = viewTop + vh + 48;
+            long aheadDist = vh * 3L;
+            long behindDist = vh;
+            long prefTop = Math.Max(0L, _scrollDir >= 0 ? (viewTop - behindDist) : (viewTop - aheadDist));
+            long prefBot = Math.Min(_totalContentHeight, _scrollDir >= 0 ? (viewBot + aheadDist) : (viewBot + behindDist));
 
             lock (_cacheLock)
             {
@@ -4729,74 +5973,181 @@ namespace PdfSplitApp
                 _canvasViewBot = viewBot;
                 _canvasPrefTop = prefTop;
                 _canvasPrefBot = prefBot;
-                EnsureTileWorkerLocked(src, pno, pxW, gen);
+                EnsureTileWorkerLocked(gen);
             }
         }
 
-        private TileDef PickNextTileLocked(PageRenderSource src, int pno, int pxW, out string outKey)
+        private static string SlotTileKey(WorkerSlotSnap s, int tileIndex, int pxW)
         {
+            return s.SourceDocId + ":" + s.LocalPageIndex + ":" + tileIndex + "@" + pxW;
+        }
+
+        private static string SlotBaseKey(WorkerSlotSnap s, int tileIndex)
+        {
+            return s.SourceDocId + ":" + s.LocalPageIndex + ":" + tileIndex;
+        }
+
+        private int FindSnapStartIndex(List<WorkerSlotSnap> snap, long docY)
+        {
+            int n = snap.Count;
+            if (n == 0) return 0;
+            int lo = 0, hi = n - 1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (snap[mid].TopPx < docY) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return Math.Max(0, lo - 1);
+        }
+
+        private bool PickNextWorkerJobLocked(
+            out WorkerSlotSnap outSlot,
+            out TileDef outTile,
+            out string outKey,
+            out string outBaseKey,
+            out bool outBuildTallDoc)
+        {
+            outSlot = null;
+            outTile = null;
             outKey = null;
-            if (src == null) return null;
-            int viewTop = _canvasViewTop;
-            int viewBot = _canvasViewBot;
-            int prefTop = _canvasPrefTop;
-            int prefBot = _canvasPrefBot;
-            int center = (viewTop + viewBot) >> 1;
+            outBaseKey = null;
+            outBuildTallDoc = false;
 
-            TileDef bestVis = null; int bestVisDist = int.MaxValue; string bestVisKey = null;
-            TileDef bestPref = null; int bestPrefDist = int.MaxValue; string bestPrefKey = null;
+            var snap = _workerSlotsSnap;
+            if (snap == null || snap.Count == 0) return false;
 
-            for (int i = 0; i < src.Tiles.Count; i++)
+            long viewTop = _canvasViewTop;
+            long viewBot = _canvasViewBot;
+            long prefTop = _canvasPrefTop;
+            long prefBot = _canvasPrefBot;
+            long center = (viewTop + viewBot) >> 1;
+
+            WorkerSlotSnap bestVisSlot = null; TileDef bestVisTile = null; long bestVisDist = long.MaxValue; string bestVisKey = null; string bestVisBase = null;
+            WorkerSlotSnap bestVisTall = null; long bestVisTallDist = long.MaxValue;
+            WorkerSlotSnap bestPrefSlot = null; TileDef bestPrefTile = null; long bestPrefDist = long.MaxValue; string bestPrefKey = null; string bestPrefBase = null;
+            WorkerSlotSnap bestPrefTall = null; long bestPrefTallDist = long.MaxValue;
+
+            int start = FindSnapStartIndex(snap, prefTop);
+            for (int i = start; i < snap.Count; i++)
             {
-                var t = src.Tiles[i];
-                int tBot = t.TopPx + t.HeightPx;
-                if (tBot < prefTop || t.TopPx > prefBot) continue;
-                string key = TileCacheKey(pno, t.TileIndex, pxW);
-                if (_bmpCache.ContainsKey(key) || _inFlight.Contains(key) || _tileFailed.Contains(key)) continue;
+                var s = snap[i];
+                if (s.TopPx > prefBot) break;
+                if (s.BottomPx < prefTop) continue;
 
-                int dist = Math.Abs(((t.TopPx + tBot) >> 1) - center);
-                if (tBot >= viewTop && t.TopPx <= viewBot)
+                bool slotVisible = (s.BottomPx >= viewTop && s.TopPx <= viewBot);
+                if (s.Source == null)
                 {
-                    if (dist < bestVisDist) { bestVisDist = dist; bestVis = t; bestVisKey = key; }
+                    if (s.IsTall && !s.TiledBuildFailed)
+                    {
+                        string tKey = "TALL:" + s.SourceDocId + ":" + s.LocalPageIndex;
+                        if (!_inFlight.Contains(tKey) && !_tiledBuildFailed.Contains(tKey))
+                        {
+                            long d = Math.Abs(((s.TopPx + s.BottomPx) >> 1) - center);
+                            if (slotVisible)
+                            {
+                                if (d < bestVisTallDist) { bestVisTallDist = d; bestVisTall = s; }
+                            }
+                            else
+                            {
+                                if (d < bestPrefTallDist) { bestPrefTallDist = d; bestPrefTall = s; }
+                            }
+                        }
+                    }
+                    continue;
                 }
-                else
+
+                for (int ti = 0; ti < s.Source.Tiles.Count; ti++)
                 {
-                    if (dist < bestPrefDist) { bestPrefDist = dist; bestPref = t; bestPrefKey = key; }
+                    var t = s.Source.Tiles[ti];
+                    long tTop = s.TopPx + t.TopPx;
+                    long tBot = tTop + t.HeightPx;
+                    if (tBot < prefTop || tTop > prefBot) continue;
+
+                    string baseKey = SlotBaseKey(s, t.TileIndex);
+                    string key = baseKey + "@" + s.WidthPx;
+                    if (_bmpCache.ContainsKey(key) || _inFlight.Contains(key) || _tileFailed.Contains(key)) continue;
+
+                    long mid = (tTop + tBot) >> 1;
+                    long dist = Math.Abs(mid - center);
+                    // Bias slightly in scroll direction so pages ahead stay warm before user reaches them
+                    bool isAhead = (_scrollDir >= 0) ? (mid >= center) : (mid <= center);
+                    if (!slotVisible && !isAhead) dist += 12000;
+
+                    if (tBot >= viewTop && tTop <= viewBot)
+                    {
+                        if (dist < bestVisDist)
+                        {
+                            bestVisDist = dist;
+                            bestVisSlot = s;
+                            bestVisTile = t;
+                            bestVisKey = key;
+                            bestVisBase = baseKey;
+                        }
+                    }
+                    else
+                    {
+                        if (dist < bestPrefDist)
+                        {
+                            bestPrefDist = dist;
+                            bestPrefSlot = s;
+                            bestPrefTile = t;
+                            bestPrefKey = key;
+                            bestPrefBase = baseKey;
+                        }
+                    }
                 }
             }
-            if (bestVis != null) { outKey = bestVisKey; return bestVis; }
-            if (bestPref != null) { outKey = bestPrefKey; return bestPref; }
-            return null;
-        }
 
-        private bool PickNextNeighborPageLocked(PageRenderSource src, int pno, int pxW, out int outNb, out int outNbW, out string outKey)
-        {
-            outNb = -1; outNbW = 0; outKey = null;
-            if (src == null || src.IsVirtualTiled || _loadedPages.Count <= 1) return false;
-            int[] nbs = new[] { pno + 1, pno + 2, pno - 1 };
-            for (int i = 0; i < nbs.Length; i++)
+            if (bestVisSlot != null)
             {
-                int nb = nbs[i];
-                if (nb < 0 || nb >= _loadedPages.Count) continue;
-                var nbLp = _loadedPages[nb];
-                if (nbLp.Info.VisualHeightPts > TALL_PAGE_THRESHOLD_PTS) continue;
-                int nbW = _fitWidth ? pxW : Math.Min(2600, Math.Max(220, ((int)Math.Round(nbLp.Info.VisualWidthPts * _zoomScale) + 4) / 8 * 8));
-                string key = TileCacheKey(nb, 0, nbW);
-                if (_bmpCache.ContainsKey(key) || _inFlight.Contains(key) || _tileFailed.Contains(key)) continue;
-                outNb = nb; outNbW = nbW; outKey = key;
+                outSlot = bestVisSlot; outTile = bestVisTile; outKey = bestVisKey; outBaseKey = bestVisBase;
+                return true;
+            }
+            if (bestVisTall != null)
+            {
+                outSlot = bestVisTall; outKey = "TALL:" + bestVisTall.SourceDocId + ":" + bestVisTall.LocalPageIndex; outBuildTallDoc = true;
+                return true;
+            }
+            if (bestPrefSlot != null)
+            {
+                outSlot = bestPrefSlot; outTile = bestPrefTile; outKey = bestPrefKey; outBaseKey = bestPrefBase;
+                return true;
+            }
+            if (bestPrefTall != null)
+            {
+                outSlot = bestPrefTall; outKey = "TALL:" + bestPrefTall.SourceDocId + ":" + bestPrefTall.LocalPageIndex; outBuildTallDoc = true;
                 return true;
             }
             return false;
         }
 
-        private void EnsureTileWorkerLocked(PageRenderSource src, int pageIndex, int pxW, int gen)
+        private void ScheduleCanvasRepaint()
         {
-            if (_tileWorkerRunning || src == null || _gridMode || _pauseBgPrefetch || IsDisposed) return;
-            string testKey;
-            int testNb, testNbW;
-            if (PickNextTileLocked(src, pageIndex, pxW, out testKey) == null &&
-                !PickNextNeighborPageLocked(src, pageIndex, pxW, out testNb, out testNbW, out testKey))
+            if (IsDisposed || !IsHandleCreated) return;
+            if (Interlocked.CompareExchange(ref _tileRepaintQueued, 1, 0) != 0) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    Interlocked.Exchange(ref _tileRepaintQueued, 0);
+                    if (!IsDisposed && !_gridMode) _canvas.Invalidate();
+                }));
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _tileRepaintQueued, 0);
+            }
+        }
+
+        private void EnsureTileWorkerLocked(int gen)
+        {
+            if (_gridMode || _pauseBgPrefetch || IsDisposed) return;
+            if (_tileWorkerRunning)
+            {
+                Monitor.PulseAll(_cacheLock);
                 return;
+            }
 
             _tileWorkerRunning = true;
             int myToken = ++_tileWorkerToken;
@@ -4805,74 +6156,116 @@ namespace PdfSplitApp
             {
                 try
                 {
-                    while (!IsDisposed && !_gridMode && !_pauseBgPrefetch && gen == Volatile.Read(ref _loadGeneration) && src == _currentSource)
+                    while (!IsDisposed && !_gridMode && !_pauseBgPrefetch && gen == Volatile.Read(ref _loadGeneration))
                     {
+                        WorkerSlotSnap slot = null;
                         TileDef tile = null;
                         string key = null;
-                        int nb = -1, nbW = 0;
-                        bool isTile = false;
+                        string baseKey = null;
+                        bool buildTall = false;
 
                         lock (_cacheLock)
                         {
-                            if (_tileWorkerToken != myToken || gen != Volatile.Read(ref _loadGeneration) || src != _currentSource) return;
-                            tile = PickNextTileLocked(src, pageIndex, pxW, out key);
-                            if (tile != null)
+                            if (_tileWorkerToken != myToken || gen != Volatile.Read(ref _loadGeneration)) return;
+                            if (!PickNextWorkerJobLocked(out slot, out tile, out key, out baseKey, out buildTall))
                             {
-                                isTile = true;
-                                _inFlight.Add(key);
+                                // Stay warm briefly so rapid scrolling wakes in <0.05ms with zero thread spawn lag!
+                                Monitor.Wait(_cacheLock, 900);
+                                if (_tileWorkerToken != myToken || gen != Volatile.Read(ref _loadGeneration) || _gridMode || _pauseBgPrefetch)
+                                {
+                                    _tileWorkerRunning = false;
+                                    return;
+                                }
+                                if (!PickNextWorkerJobLocked(out slot, out tile, out key, out baseKey, out buildTall))
+                                {
+                                    _tileWorkerRunning = false;
+                                    return;
+                                }
                             }
-                            else if (PickNextNeighborPageLocked(src, pageIndex, pxW, out nb, out nbW, out key))
-                            {
-                                _inFlight.Add(key);
-                            }
-                            else
-                            {
-                                _tileWorkerRunning = false;
-                                return;
-                            }
+                            _inFlight.Add(key);
                         }
 
                         try
                         {
-                            Bitmap bmp = null;
-                            if (isTile)
+                            if (buildTall)
                             {
-                                bmp = RenderTileFast(src, pageIndex, tile, pxW);
-                            }
-                            else
-                            {
-                                var nbLp = _loadedPages[nb];
-                                SourceDocument nbDoc;
-                                if (_sourceDocs.TryGetValue(nbLp.SourceDocId, out nbDoc))
+                                CachedTiledDoc built = GetOrBuildTiledDoc(slot.PageIndex);
+                                if (built == null)
                                 {
-                                    int nbH = Math.Max(1, (int)Math.Round(nbLp.Info.VisualHeightPts * (nbW / Math.Max(1.0, nbLp.Info.VisualWidthPts))));
-                                    if (nbLp.IsImage) bmp = RenderImageBitmapAtWidth(nbDoc, nbW, nbH);
-                                    else bmp = RenderTileFromDoc(nbDoc.WinrtDoc, new TileDef { TileIndex = 0, DocPageIndex = (uint)nbLp.LocalPageIndex, HeightPx = nbH }, nbW);
-                                }
-                            }
-
-                            if (bmp != null)
-                            {
-                                if (gen == Volatile.Read(ref _loadGeneration))
-                                {
-                                    StoreInCache(key, bmp);
-                                    if (isTile && !IsDisposed)
+                                    lock (_cacheLock)
                                     {
-                                        BeginInvoke((Action)(() =>
-                                        {
-                                            if (!IsDisposed && _currentPage == pageIndex)
-                                                _canvas.Invalidate();
-                                        }));
+                                        if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
+                                            _tiledBuildFailed.Add(key);
                                     }
                                 }
-                                else bmp.Dispose();
+                                if (gen == Volatile.Read(ref _loadGeneration) && !IsDisposed)
+                                {
+                                    SafeBeginInvoke(() =>
+                                    {
+                                        if (IsDisposed || gen != Volatile.Read(ref _loadGeneration)) return;
+                                        if (slot.PageIndex >= 0 && slot.PageIndex < _slots.Count)
+                                        {
+                                            var live = _slots[slot.PageIndex];
+                                            if (built != null)
+                                            {
+                                                var newSrc = BuildFastPageSource(slot.PageIndex, live.WidthPx);
+                                                if (live.Source != null) live.Source.Dispose();
+                                                live.Source = newSrc;
+                                                if (newSrc != null && newSrc.TotalPixelHeight != live.HeightPx)
+                                                {
+                                                    long oldBot = live.BottomPx;
+                                                    long delta = newSrc.TotalPixelHeight - live.HeightPx;
+                                                    live.HeightPx = newSrc.TotalPixelHeight;
+                                                    for (int k = slot.PageIndex + 1; k < _slots.Count; k++)
+                                                        _slots[k].TopPx += delta;
+                                                    _totalContentHeight += delta;
+                                                    _canvas.UpdateDocumentLayoutMetrics(_contentWidth, _totalContentHeight);
+                                                    if (slot.PageIndex < _currentPage || oldBot <= _canvas.ScrollYLong)
+                                                    {
+                                                        _canvas.ScrollYLong = Math.Max(0L, Math.Min(MaxScrollYLong, _canvas.ScrollYLong + delta));
+                                                        if (_smoothActiveY)
+                                                        {
+                                                            _smoothCurY = Math.Max(0, Math.Min(MaxScrollYLong, _smoothCurY + delta));
+                                                            _smoothTargetY = Math.Max(0, Math.Min(MaxScrollYLong, _smoothTargetY + delta));
+                                                        }
+                                                    }
+                                                    UpdateScrollbars();
+                                                    SyncCurrentPageFromScroll();
+                                                }
+                                            }
+                                            else
+                                            {
+                                                live.TiledBuildFailed = true;
+                                            }
+                                            PushWorkerSlotsSnapshot();
+                                            EnsureVisibleTilesAndPrefetch();
+                                            _canvas.Invalidate();
+                                        }
+                                    });
+                                }
                             }
                             else
                             {
-                                lock (_cacheLock)
+                                Bitmap bmp = RenderTileFast(slot.Source, slot.PageIndex, tile, slot.WidthPx, false);
+                                if (bmp != null)
                                 {
-                                    if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
-                                        _tileFailed.Add(key);
+                                    if (gen == Volatile.Read(ref _loadGeneration))
+                                    {
+                                        StoreInCache(key, baseKey, bmp);
+                                        ScheduleCanvasRepaint();
+                                    }
+                                    else
+                                    {
+                                        bmp.Dispose();
+                                    }
+                                }
+                                else
+                                {
+                                    lock (_cacheLock)
+                                    {
+                                        if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
+                                            _tileFailed.Add(key);
+                                    }
                                 }
                             }
                         }
@@ -4881,7 +6274,10 @@ namespace PdfSplitApp
                             lock (_cacheLock)
                             {
                                 if (gen == Volatile.Read(ref _loadGeneration) && _tileWorkerToken == myToken)
-                                    _tileFailed.Add(key);
+                                {
+                                    if (buildTall) _tiledBuildFailed.Add(key);
+                                    else _tileFailed.Add(key);
+                                }
                             }
                         }
                         finally
@@ -4927,8 +6323,10 @@ namespace PdfSplitApp
 
         private Bitmap RenderImageBitmapAtWidth(SourceDocument sd, int targetW, int targetH)
         {
-            if (sd == null || sd.RawBytes == null) return null;
-            using (var ms = new MemoryStream(sd.RawBytes))
+            if (sd == null) return null;
+            byte[] bytes = sd.RawBytes;
+            if (bytes == null) return null;
+            using (var ms = new MemoryStream(bytes))
             using (var raw = Image.FromStream(ms, false, false))
             {
                 bool swapped = (sd.ExifRotate == 90 || sd.ExifRotate == 270);
@@ -5008,7 +6406,7 @@ namespace PdfSplitApp
             return DecodeRawBmpToBitmap(bmpBytes, ilen, false);
         }
 
-        private void StoreInCache(string key, Bitmap bmp)
+        private void StoreInCache(string key, string baseKey, Bitmap bmp)
         {
             long bmpBytes = (long)bmp.Width * bmp.Height * 4L;
             lock (_cacheLock)
@@ -5028,6 +6426,8 @@ namespace PdfSplitApp
                     _cacheBytes += bmpBytes;
                     _lruOrder.AddFirst(key);
                 }
+                if (!string.IsNullOrEmpty(baseKey))
+                    _lastGoodKeyByTile[baseKey] = key;
 
                 // Evict oldest tiles cleanly once over budget (never evicting while painting via lock)
                 while (_cacheBytes > MAX_CACHE_BYTES && _lruOrder.Count > 4)
@@ -5043,6 +6443,14 @@ namespace PdfSplitApp
                         _bmpCache.Remove(evictKey);
                         evictBmp.Dispose();
                     }
+                    int atIdx = evictKey.LastIndexOf('@');
+                    if (atIdx > 0)
+                    {
+                        string bk = evictKey.Substring(0, atIdx);
+                        string mapped;
+                        if (_lastGoodKeyByTile.TryGetValue(bk, out mapped) && mapped == evictKey)
+                            _lastGoodKeyByTile.Remove(bk);
+                    }
                 }
             }
         }
@@ -5055,6 +6463,7 @@ namespace PdfSplitApp
 
         private void DisposeDocAndCache()
         {
+            StopSmoothScroll();
             ResetTileWorkerForNewGeneration();
             ClearThumbCache();
             lock (_winrtLock)
@@ -5062,12 +6471,22 @@ namespace PdfSplitApp
             lock (_cacheLock)
             {
                 if (_currentSource != null) { _currentSource.Dispose(); _currentSource = null; }
-                _canvas.SetPageState(null, 0, 0, 0, 0, 0, new PageEditState());
+                foreach (var sl in _slots)
+                {
+                    if (sl.Source != null) sl.Source.Dispose();
+                }
+                _slots.Clear();
+                _workerSlotsSnap = new List<WorkerSlotSnap>();
+                _totalContentHeight = 0;
+                _contentWidth = 0;
+                _canvas.SetDocumentLayout(_slots, 0, 0, 0);
                 foreach (var kv in _bmpCache) kv.Value.Dispose();
                 _bmpCache.Clear();
                 _lruOrder.Clear();
+                _lastGoodKeyByTile.Clear();
                 _inFlight.Clear();
                 _tileFailed.Clear();
+                _tiledBuildFailed.Clear();
                 _cacheBytes = 0;
                 foreach (var kv in _tiledDocCache) kv.Value.Dispose();
                 _tiledDocCache.Clear();
@@ -5079,14 +6498,17 @@ namespace PdfSplitApp
 
         private PageEditState GetOrCreateState(int pageIndex)
         {
-            PageEditState st;
-            if (!_pageStates.TryGetValue(pageIndex, out st))
+            lock (_pageStates)
             {
-                st = new PageEditState();
-                _pageStates[pageIndex] = st;
+                PageEditState st;
+                if (!_pageStates.TryGetValue(pageIndex, out st))
+                {
+                    st = new PageEditState();
+                    _pageStates[pageIndex] = st;
+                }
+                st.EnsureSync();
+                return st;
             }
-            st.EnsureSync();
-            return st;
         }
 
         private Stack<PageEditState> GetUndoStack(int pageIndex)
@@ -5112,14 +6534,21 @@ namespace PdfSplitApp
 
         private void Canvas_AddLine(double yPts)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
-            double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            Canvas_AddLine(pg, yPts);
+        }
+
+        private void Canvas_AddLine(int pageIndex, double yPts)
+        {
+            if (_processing || pageIndex < 0 || pageIndex >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pageIndex);
+            double vh = _loadedPages[pageIndex].Info.VisualHeightPts;
             if (yPts < 1.0 || yPts > vh - 1.0) return;
             foreach (double existing in st.Cuts)
                 if (Math.Abs(existing - yPts) < 1.0) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pageIndex, st);
             st.InsertCut(yPts);
             if (_chkCropAll.Checked && !_globalCropTemplate.IsZero)
             {
@@ -5133,7 +6562,8 @@ namespace PdfSplitApp
                 double d = Math.Abs(st.Cuts[i] - yPts);
                 if (d < bestD) { bestD = d; newIdx = i; }
             }
-            _canvas.UpdateState(st);
+            _canvas.SwitchEditPage(pageIndex);
+            _canvas.RefreshEditState(st);
             _canvas.SelectCutIndex(newIdx);
             if (_activeTool == AnnotationTool.SplitLine) RebuildAnnotOptionsPanel();
             UpdateUiState();
@@ -5141,29 +6571,33 @@ namespace PdfSplitApp
 
         private void Canvas_DeleteLine(int index)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (_processing || pg < 0 || pg >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pg);
             if (index < 0 || index >= st.Cuts.Count) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pg, st);
             st.RemoveCut(index);
-            _canvas.UpdateState(st);
+            _canvas.RefreshEditState(st);
             if (_activeTool == AnnotationTool.SplitLine) RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
 
         private void Canvas_MoveLineCommit(int index, double oldYPts, double newYPts)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (_processing || pg < 0 || pg >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pg);
             if (index < 0 || index >= st.Cuts.Count) return;
             if (Math.Abs(newYPts - oldYPts) < 0.2)
             {
                 st.Cuts[index] = oldYPts;
-                _canvas.UpdateState(st);
+                _canvas.RefreshEditState(st);
                 return;
             }
-            double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
+            double vh = _loadedPages[pg].Info.VisualHeightPts;
             newYPts = Math.Max(1.0, Math.Min(vh - 1.0, newYPts));
             for (int j = 0; j < st.Cuts.Count; j++)
             {
@@ -5171,7 +6605,7 @@ namespace PdfSplitApp
                 if (Math.Abs(newYPts - st.Cuts[j]) < 1.0)
                 {
                     st.Cuts[index] = oldYPts;
-                    _canvas.UpdateState(st);
+                    _canvas.RefreshEditState(st);
                     SetStatus("Split lines must be at least 1 pt apart", Color.FromArgb(185, 28, 28));
                     return;
                 }
@@ -5179,39 +6613,39 @@ namespace PdfSplitApp
 
             var before = st.Clone();
             before.Cuts[index] = oldYPts;
-            PushUndoSnapshot(_currentPage, before);
+            PushUndoSnapshot(pg, before);
             int movedIdx = st.MoveCutCommit(index, newYPts);
-            _canvas.UpdateState(st);
+            _canvas.RefreshEditState(st);
             _canvas.SelectCutIndex(movedIdx);
             UpdateUiState();
         }
 
-        private void Canvas_RotateSlice(int sliceIndex, int deltaDeg)
+        private void Canvas_RotateSlice(int pageIndex, int sliceIndex, int deltaDeg)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
+            if (_processing || pageIndex < 0 || pageIndex >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pageIndex);
             if (sliceIndex < 0 || sliceIndex >= st.SliceRotations.Count) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pageIndex, st);
             int cur = st.SliceRotations[sliceIndex];
             st.SliceRotations[sliceIndex] = ((cur + deltaDeg) % 360 + 360) % 360;
-            _canvas.UpdateState(st);
+            _canvas.Invalidate();
             UpdateUiState();
         }
 
-        private void Canvas_DeleteSlice(int sliceIndex)
+        private void Canvas_DeleteSlice(int pageIndex, int sliceIndex)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
+            if (_processing || pageIndex < 0 || pageIndex >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pageIndex);
             if (sliceIndex < 0 || sliceIndex >= st.SliceDeleted.Count) return;
             if (st.SliceDeleted[sliceIndex]) return;
 
-            double vh = _loadedPages[_currentPage].Info.VisualHeightPts;
+            double vh = _loadedPages[pageIndex].Info.VisualHeightPts;
             double y0 = sliceIndex == 0 ? 0.0 : st.Cuts[sliceIndex - 1];
             double y1 = sliceIndex == st.Cuts.Count ? vh : st.Cuts[sliceIndex];
             double mm = (y1 - y0) * (25.4 / 72.0);
             string label = st.Cuts.Count == 0
-                ? string.Format(CultureInfo.InvariantCulture, "Page {0} ({1:0} mm)", _currentPage + 1, mm)
+                ? string.Format(CultureInfo.InvariantCulture, "Page {0} ({1:0} mm)", pageIndex + 1, mm)
                 : string.Format(CultureInfo.InvariantCulture, "Section #{0} ({1:0} mm)", sliceIndex + 1, mm);
 
             var res = MessageBox.Show(this,
@@ -5223,22 +6657,22 @@ namespace PdfSplitApp
 
             if (res != DialogResult.Yes) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pageIndex, st);
             st.SliceDeleted[sliceIndex] = true;
-            _canvas.UpdateState(st);
+            _canvas.Invalidate();
             UpdateUiState();
         }
 
-        private void Canvas_RestoreSlice(int sliceIndex)
+        private void Canvas_RestoreSlice(int pageIndex, int sliceIndex)
         {
-            if (_processing || _currentPage < 0) return;
-            var st = GetOrCreateState(_currentPage);
+            if (_processing || pageIndex < 0 || pageIndex >= _loadedPages.Count) return;
+            var st = GetOrCreateState(pageIndex);
             if (sliceIndex < 0 || sliceIndex >= st.SliceDeleted.Count) return;
             if (!st.SliceDeleted[sliceIndex]) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pageIndex, st);
             st.SliceDeleted[sliceIndex] = false;
-            _canvas.UpdateState(st);
+            _canvas.Invalidate();
             UpdateUiState();
         }
 
@@ -5259,13 +6693,12 @@ namespace PdfSplitApp
 
         private void ScheduleThumbRepaint()
         {
-            if (IsDisposed) return;
-            BeginInvoke((Action)(() =>
+            SafeBeginInvoke(() =>
             {
                 if (IsDisposed || !_gridMode) return;
                 _thumbRepaintPending = true;
                 if (!_thumbRepaintTimer.Enabled) _thumbRepaintTimer.Start();
-            }));
+            });
         }
 
         private void ToggleGridMode()
@@ -5287,8 +6720,10 @@ namespace PdfSplitApp
             _gridCanvas.Visible = _gridMode;
             _gridVScroll.Visible = _gridMode && _gridCanvas.ContentHeight > Math.Max(1, _gridCanvas.ClientSize.Height);
             _annotBar.Visible = !_gridMode;
-            UpdateTopSplitHintsLayout();
-            if (_gridMode) _canvas.CommitActiveTextEdit();
+            _topPageNav.Visible = !_gridMode;
+            UpdateTopBarResponsiveLayout();
+            UpdateSplitHintsLayout();
+            if (_gridMode) { StopSmoothScroll(); _canvas.CommitActiveTextEdit(); }
 
             _btnZoomOut.Visible = !_gridMode;
             _btnZoomFit.Visible = !_gridMode;
@@ -5298,8 +6733,6 @@ namespace PdfSplitApp
             _chkCropAll.Visible = !_gridMode && _cropMode;
             _btnCropReset.Visible = !_gridMode && _cropMode;
             _btnClearPage.Visible = !_gridMode;
-            _btnPrev.Visible = !_gridMode;
-            _btnNext.Visible = !_gridMode;
 
             if (_gridMode)
             {
@@ -5318,6 +6751,8 @@ namespace PdfSplitApp
                 _btnGridToggle.BackColor = Color.FromArgb(241, 245, 249);
                 _btnGridToggle.ForeColor = Color.FromArgb(30, 41, 59);
                 _lblHint.Text = "Left Click: Add Red Line   •   Drag Line: Adjust   •   Right Click Line: Delete   •   G: Grid View   •   C: Crop   •   Ctrl+Wheel: Zoom";
+                if (_slots.Count != _loadedPages.Count)
+                    RebuildDocumentLayout(false);
                 UpdateScrollbars();
                 EnsureVisibleTilesAndPrefetch();
                 _canvas.Invalidate();
@@ -5359,6 +6794,7 @@ namespace PdfSplitApp
             }
             // Collect per-page slice positions so newly created slices NEVER insert right after slice 0 (which reversed 0,22,21,...,1!)
             var slicesByPage = new Dictionary<int, List<int>>();
+            var firstIdxByPage = new Dictionary<int, int>();
             var lastIdxByPage = new Dictionary<int, int>();
             for (int i = 0; i < kept.Count; i++)
             {
@@ -5368,6 +6804,7 @@ namespace PdfSplitApp
                 {
                     list = new List<int>();
                     slicesByPage[k.PageIndex] = list;
+                    firstIdxByPage[k.PageIndex] = i;
                 }
                 list.Add(k.SliceIndex);
                 lastIdxByPage[k.PageIndex] = i;
@@ -5393,8 +6830,9 @@ namespace PdfSplitApp
                 {
                     if (existing[j] <= existing[j - 1]) { isAscending = false; break; }
                 }
+                bool isContiguous = (lastIdxByPage[k.PageIndex] - firstIdxByPage[k.PageIndex] + 1 == existing.Count);
 
-                if (isAscending && existing.Count > 0 && k.SliceIndex == existing[0] && emittedPages.Add(k.PageIndex))
+                if (isAscending && isContiguous && existing.Count > 0 && k.SliceIndex == existing[0] && emittedPages.Add(k.PageIndex))
                 {
                     // Emit ALL slices of this page in exact top-to-bottom 0..Cuts.Count order!
                     // Keep existing slices' exact presence + insert any newly split slices at their natural ascending spot.
@@ -5519,6 +6957,7 @@ namespace PdfSplitApp
             _suppressScrollEvent = true;
             _gridVScroll.Value = Math.Max(0, Math.Min(ny, Math.Max(0, _gridVScroll.Maximum - _gridVScroll.LargeChange + 1)));
             _suppressScrollEvent = false;
+            _gridCanvas.RefreshDropTargetAfterScroll();
             _gridCanvas.Invalidate();
         }
 
@@ -5529,8 +6968,8 @@ namespace PdfSplitApp
             var st = GetOrCreateState(card.Key.PageIndex);
             _gridUndo.Push(new GridHistoryItem { IsOrderChange = false, PageIndex = card.Key.PageIndex, PageSnapshot = st.Clone() });
             _gridRedo.Clear();
-            PushUndoSnapshot(card.Key.PageIndex, st);
             st.SliceRotations[card.Key.SliceIndex] = ((st.SliceRotations[card.Key.SliceIndex] + deltaDeg) % 360 + 360) % 360;
+            MarkDirty();
             RebuildGridCards(false);
             UpdateUiState();
         }
@@ -5549,8 +6988,8 @@ namespace PdfSplitApp
             if (res != DialogResult.Yes) return;
             _gridUndo.Push(new GridHistoryItem { IsOrderChange = false, PageIndex = card.Key.PageIndex, PageSnapshot = st.Clone() });
             _gridRedo.Clear();
-            PushUndoSnapshot(card.Key.PageIndex, st);
             st.SliceDeleted[card.Key.SliceIndex] = true;
+            MarkDirty();
             RebuildGridCards(false);
             UpdateUiState();
         }
@@ -5562,8 +7001,8 @@ namespace PdfSplitApp
             var st = GetOrCreateState(card.Key.PageIndex);
             _gridUndo.Push(new GridHistoryItem { IsOrderChange = false, PageIndex = card.Key.PageIndex, PageSnapshot = st.Clone() });
             _gridRedo.Clear();
-            PushUndoSnapshot(card.Key.PageIndex, st);
             st.SliceDeleted[card.Key.SliceIndex] = false;
+            MarkDirty();
             RebuildGridCards(false);
             UpdateUiState();
         }
@@ -5639,11 +7078,11 @@ namespace PdfSplitApp
         {
             if (cardIndex < 0 || cardIndex >= _gridCanvas.Cards.Count) return;
             var card = _gridCanvas.Cards[cardIndex];
-            _currentPage = card.Key.PageIndex;
-            var pInfo = _loadedPages[_currentPage].Info;
+            int targetPg = card.Key.PageIndex;
+            var pInfo = _loadedPages[targetPg].Info;
             double ratio = (pInfo.VisualHeightPts > 1 && card.YTopPts > 0) ? (card.YTopPts / pInfo.VisualHeightPts) : 0.0;
             SetGridMode(false);
-            ShowCurrentPage(true, ratio);
+            ScrollToPage(targetPg, ratio, false);
         }
 
         private void StoreThumbLruLocked(string key, Bitmap thumb)
@@ -5881,15 +7320,23 @@ namespace PdfSplitApp
                 Bitmap outBmp = RenderTiledSliceBitmap(tiled, vw, sx0, sy0, sx1, sy1, targetW, maxOutHeight, false, ref tmpBuf);
                 if (outBmp == null) return null;
 
-                PageEditState stAnn;
-                lock (_pageStates) { _pageStates.TryGetValue(pno, out stAnn); }
-                var annT = stAnn != null ? stAnn.Annotations : null;
-                if (annT != null && annT.HasAny)
+                PageAnnotations annClone = null;
+                lock (_pageStates)
                 {
-                    double sx = outBmp.Width / Math.Max(1.0, sx1 - sx0);
-                    double sy = outBmp.Height / Math.Max(1.0, sy1 - sy0);
-                    using (var g = Graphics.FromImage(outBmp))
-                        AnnotationRenderer.DrawOnGraphics(g, annT, sx0, sy0, 0, 0, sx, sy, -1);
+                    PageEditState stAnn;
+                    if (_pageStates.TryGetValue(pno, out stAnn) && stAnn != null && stAnn.Annotations != null && stAnn.Annotations.HasAny)
+                        annClone = stAnn.Annotations.Clone();
+                }
+                if (annClone != null)
+                {
+                    try
+                    {
+                        double sx = outBmp.Width / Math.Max(1.0, sx1 - sx0);
+                        double sy = outBmp.Height / Math.Max(1.0, sy1 - sy0);
+                        using (var g = Graphics.FromImage(outBmp))
+                            AnnotationRenderer.DrawOnGraphics(g, annClone, sx0, sy0, 0, 0, sx, sy, -1);
+                    }
+                    finally { annClone.ClearAll(); }
                 }
                 return outBmp;
             }
@@ -5910,38 +7357,43 @@ namespace PdfSplitApp
 
         private Bitmap DrawAnnotationsAndCrop(Bitmap full, int pno, double vw, double vh, GridCardModel card)
         {
-            PageEditState pageSt = null;
+            PageAnnotations ann = null;
             if (pno >= 0 && pno < _loadedPages.Count)
             {
-                lock (_pageStates) { _pageStates.TryGetValue(pno, out pageSt); }
+                lock (_pageStates)
+                {
+                    PageEditState pageSt;
+                    if (_pageStates.TryGetValue(pno, out pageSt) && pageSt != null && pageSt.Annotations != null && pageSt.Annotations.HasAny)
+                        ann = pageSt.Annotations.Clone();
+                }
             }
-            var ann = pageSt != null ? pageSt.Annotations : null;
-            if (ann != null && ann.HasAny)
+            if (ann != null)
             {
-                double sx = full.Width / vw;
-                double sy = full.Height / vh;
-                float avg = (float)((sx + sy) * 0.5);
-                // 0. Draw Whiteout boxes & opaque Eraser strokes FIRST, then Pasted/Dropped Images!
-                if (ann.HasErasers)
+                try
                 {
+                    double sx = full.Width / vw;
+                    double sy = full.Height / vh;
+                    float avg = (float)((sx + sy) * 0.5);
+                    if (ann.HasErasers)
+                    {
+                        using (var g = Graphics.FromImage(full))
+                            AnnotationRenderer.DrawErasersOnGraphics(g, ann, 0, 0, 0, 0, sx, sy);
+                    }
+                    if (ann.Images != null && ann.Images.Count > 0)
+                    {
+                        using (var g = Graphics.FromImage(full))
+                            AnnotationRenderer.DrawImagesOnGraphics(g, ann, 0, 0, 0, 0, sx, sy, false);
+                    }
+                    for (int i = 0; i < ann.Strokes.Count; i++)
+                    {
+                        var st = ann.Strokes[i];
+                        if (st.IsHighlighter && !st.IsEraser)
+                            AnnotationRenderer.ApplyMultiplyHighlighterToBitmap(full, st, 0, 0, 0, 0, sx, sy, avg);
+                    }
                     using (var g = Graphics.FromImage(full))
-                        AnnotationRenderer.DrawErasersOnGraphics(g, ann, 0, 0, 0, 0, sx, sy);
+                        AnnotationRenderer.DrawOnGraphics(g, ann, 0, 0, 0, 0, sx, sy, -1, true, true);
                 }
-                if (ann.Images != null && ann.Images.Count > 0)
-                {
-                    using (var g = Graphics.FromImage(full))
-                        AnnotationRenderer.DrawImagesOnGraphics(g, ann, 0, 0, 0, 0, sx, sy, false);
-                }
-                // 1. TRUE Adobe Multiply for highlighters directly onto Bitmap (keeps black text 100% crisp!)
-                for (int i = 0; i < ann.Strokes.Count; i++)
-                {
-                    var st = ann.Strokes[i];
-                    if (st.IsHighlighter && !st.IsEraser)
-                        AnnotationRenderer.ApplyMultiplyHighlighterToBitmap(full, st, 0, 0, 0, 0, sx, sy, avg);
-                }
-                // 2. Pen, replacement Text, Tick & Cross on top
-                using (var g = Graphics.FromImage(full))
-                    AnnotationRenderer.DrawOnGraphics(g, ann, 0, 0, 0, 0, sx, sy, -1, true, true);
+                finally { ann.ClearAll(); }
             }
             return CropFullBitmap(full, vw, vh, card);
         }
@@ -6479,37 +7931,67 @@ namespace PdfSplitApp
                 UpdateToolHint();
             }
             _canvas.SetCropMode(_cropMode, _chkCropAll.Checked);
-            UpdateTopSplitHintsLayout();
+            UpdateTopBarResponsiveLayout();
         }
 
-        private void LayoutTopHintsPair(bool compact)
+        private void UpdateTopBarResponsiveLayout()
+        {
+            if (_topBarRef == null || _outTopPanelRef == null || _topLeftRef == null || _topRightRef == null) return;
+            int navW = (_topPageNav != null && _topPageNav.Visible) ? _topPageNav.Width : 0;
+            int availForOut = _topBarRef.ClientSize.Width - _topBarRef.Padding.Horizontal
+                - _topLeftRef.Width - _topRightRef.Width - navW - 8;
+            bool showOut = availForOut >= 90;
+            if (_outTopPanelRef.Visible != showOut)
+                _outTopPanelRef.Visible = showOut;
+            if (showOut)
+            {
+                bool showLbl = availForOut >= 175;
+                if (_lblOutTopRef != null && _lblOutTopRef.Visible != showLbl)
+                    _lblOutTopRef.Visible = showLbl;
+                int targetOutW = Math.Max(90, Math.Min(230, availForOut));
+                if (_outTopPanelRef.Width != targetOutW)
+                    _outTopPanelRef.Width = targetOutW;
+            }
+        }
+
+        private void LayoutHintsPair(bool compact)
         {
             _btnHintA4Portrait.Compact = compact;
             _btnHintA4Landscape.Compact = compact;
-            int left = 6;
-            int top = 1;
-            _btnHintA4Portrait.Location = new Point(left, top);
-            _btnHintA4Landscape.Location = new Point(left + _btnHintA4Portrait.Width - 1, top);
-            _topHintsPanel.Width = left + _btnHintA4Portrait.Width + _btnHintA4Landscape.Width - 1 + 4;
+            _btnHintA4Portrait.Location = new Point(0, 0);
+            _btnHintA4Landscape.Location = new Point(_btnHintA4Portrait.Width - 1, 0);
+            _annotHintsPanel.Width = _btnHintA4Portrait.Width + _btnHintA4Landscape.Width - 1;
+            _annotHintsPanel.Height = 26;
             if (_btnHintA4Portrait.Active) _btnHintA4Portrait.BringToFront();
             else if (_btnHintA4Landscape.Active) _btnHintA4Landscape.BringToFront();
         }
 
-        private void UpdateTopSplitHintsLayout()
+        private void UpdateSplitHintsLayout()
         {
-            if (_topHintsPanel == null || _topBarRef == null) return;
+            if (_annotHintsPanel == null || _annotBarRef == null) return;
             if (_gridMode)
             {
-                _topHintsPanel.Visible = false;
+                _annotHintsPanel.Visible = false;
+                if (_annotHintsSep != null) _annotHintsSep.Visible = false;
                 return;
             }
-            int avail = _topBarRef.ClientSize.Width - _topBarRef.Padding.Horizontal
-                - _topLeftRef.Width - _outTopPanelRef.Width - _topRightRef.Width;
-            bool show = avail >= 118;
-            _topHintsPanel.Visible = show;
+            int nonHintRightW = _btnPdfLock.Width + _btnPdfLock.Margin.Horizontal
+                + _btnImageSig.Width + _btnImageSig.Margin.Horizontal + 18;
+            int optNeedW = (_annotOptions != null && _annotOptions.Controls.Count > 0)
+                ? Math.Min(560, _annotOptions.PreferredSize.Width + 6)
+                : 0;
+            int availForHints = _annotBarRef.ClientSize.Width - _annotBarRef.Padding.Horizontal
+                - _annotToolsFlowRef.Width - _annotSepRef.Width - nonHintRightW - optNeedW;
+            bool show = availForHints >= 122;
+            _annotHintsPanel.Visible = show;
+            if (_annotHintsSep != null) _annotHintsSep.Visible = show;
             if (show)
             {
-                LayoutTopHintsPair(avail < 224);
+                LayoutHintsPair(availForHints < 228);
+            }
+            if (_activeTool == AnnotationTool.SplitLine && Math.Abs(_annotOptions.ClientSize.Width - _lastAnnotOptsWidth) >= 20 && !_syncingOptionsUi)
+            {
+                RebuildAnnotOptionsPanel();
             }
         }
 
@@ -6580,9 +8062,11 @@ namespace PdfSplitApp
 
         private void ResetCropAction()
         {
-            if (_processing || _currentPage < 0) return;
-            var cur = GetOrCreateState(_currentPage);
-            PushUndoSnapshot(_currentPage, cur);
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (_processing || pg < 0) return;
+            var cur = GetOrCreateState(pg);
+            PushUndoSnapshot(pg, cur);
             if (_chkCropAll.Checked)
             {
                 _globalCropTemplate = new CropInsets();
@@ -6598,15 +8082,17 @@ namespace PdfSplitApp
                 for (int s = 0; s < cur.SliceCrops.Count; s++)
                     cur.SliceCrops[s] = new CropInsets();
             }
-            _canvas.UpdateState(cur);
+            _canvas.RefreshEditState(cur);
             UpdateUiState();
         }
 
         private void Canvas_CropCommit(PageEditState beforeSnapshot, int sliceIndex, CropInsets newCrop, bool applyAll)
         {
-            if (_processing || _currentPage < 0) return;
-            PushUndoSnapshot(_currentPage, beforeSnapshot);
-            var st = GetOrCreateState(_currentPage);
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (_processing || pg < 0) return;
+            PushUndoSnapshot(pg, beforeSnapshot);
+            var st = GetOrCreateState(pg);
             if (applyAll)
             {
                 _globalCropTemplate = newCrop;
@@ -6621,27 +8107,29 @@ namespace PdfSplitApp
             {
                 st.SliceCrops[sliceIndex] = newCrop;
             }
-            _canvas.UpdateState(st);
+            _canvas.RefreshEditState(st);
             UpdateUiState();
         }
 
         private void ClearCurrentPageCuts()
         {
-            if (_processing || _currentPage < 0) return;
+            int pg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
+            if (_processing || pg < 0) return;
             _canvas.CommitActiveTextEdit();
-            var st = GetOrCreateState(_currentPage);
+            var st = GetOrCreateState(pg);
             st.EnsureSync();
             bool hasChanges = st.Cuts.Count > 0 || st.SliceRotations[0] != 0 || st.SliceDeleted[0] || !st.SliceCrops[0].IsZero || (st.Annotations != null && st.Annotations.HasAny);
             if (!hasChanges) return;
 
-            PushUndoSnapshot(_currentPage, st);
+            PushUndoSnapshot(pg, st);
             st.Cuts.Clear();
             st.SliceRotations.Clear(); st.SliceRotations.Add(0);
             st.SliceDeleted.Clear(); st.SliceDeleted.Add(false);
             st.SliceCrops.Clear(); st.SliceCrops.Add(new CropInsets());
             st.Annotations.ClearAll();
             _canvas.ClearSelection();
-            _canvas.UpdateState(st);
+            _canvas.RefreshEditState(st);
             RebuildAnnotOptionsPanel();
             UpdateUiState();
         }
@@ -6662,20 +8150,27 @@ namespace PdfSplitApp
                     var curSt = GetOrCreateState(h.PageIndex);
                     _gridRedo.Push(new GridHistoryItem { IsOrderChange = false, PageIndex = h.PageIndex, PageSnapshot = curSt.Clone() });
                     _pageStates[h.PageIndex] = h.PageSnapshot;
-                    if (h.PageIndex == _currentPage) _canvas.UpdateState(h.PageSnapshot);
+                    if (h.PageIndex == _canvas.EditPageIndex) _canvas.RefreshEditState(h.PageSnapshot);
                 }
                 MarkDirty();
                 RebuildGridCards(false);
                 UpdateUiState();
                 return;
             }
-            var u = GetUndoStack(_currentPage);
+            int pg = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
+            var u = GetUndoStack(pg);
+            if (u.Count == 0 && pg != _currentPage)
+            {
+                pg = _currentPage;
+                u = GetUndoStack(pg);
+            }
             if (u.Count == 0) return;
-            var cur = GetOrCreateState(_currentPage);
-            GetRedoStack(_currentPage).Push(cur.Clone());
+            var cur = GetOrCreateState(pg);
+            GetRedoStack(pg).Push(cur.Clone());
             var prev = u.Pop();
-            _pageStates[_currentPage] = prev;
-            _canvas.UpdateState(prev);
+            _pageStates[pg] = prev;
+            if (pg == _canvas.EditPageIndex) _canvas.RefreshEditState(prev);
+            else _canvas.Invalidate();
             MarkDirty();
             if (_gridMode) RebuildGridCards(false);
             RebuildAnnotOptionsPanel();
@@ -6698,20 +8193,27 @@ namespace PdfSplitApp
                     var curSt = GetOrCreateState(h.PageIndex);
                     _gridUndo.Push(new GridHistoryItem { IsOrderChange = false, PageIndex = h.PageIndex, PageSnapshot = curSt.Clone() });
                     _pageStates[h.PageIndex] = h.PageSnapshot;
-                    if (h.PageIndex == _currentPage) _canvas.UpdateState(h.PageSnapshot);
+                    if (h.PageIndex == _canvas.EditPageIndex) _canvas.RefreshEditState(h.PageSnapshot);
                 }
                 MarkDirty();
                 RebuildGridCards(false);
                 UpdateUiState();
                 return;
             }
-            var r = GetRedoStack(_currentPage);
+            int pg = (_canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count) ? _canvas.EditPageIndex : _currentPage;
+            var r = GetRedoStack(pg);
+            if (r.Count == 0 && pg != _currentPage)
+            {
+                pg = _currentPage;
+                r = GetRedoStack(pg);
+            }
             if (r.Count == 0) return;
-            var cur = GetOrCreateState(_currentPage);
-            GetUndoStack(_currentPage).Push(cur.Clone());
+            var cur = GetOrCreateState(pg);
+            GetUndoStack(pg).Push(cur.Clone());
             var next = r.Pop();
-            _pageStates[_currentPage] = next;
-            _canvas.UpdateState(next);
+            _pageStates[pg] = next;
+            if (pg == _canvas.EditPageIndex) _canvas.RefreshEditState(next);
+            else _canvas.Invalidate();
             MarkDirty();
             if (_gridMode) RebuildGridCards(false);
             RebuildAnnotOptionsPanel();
@@ -6721,126 +8223,168 @@ namespace PdfSplitApp
         private void GoPrevPage()
         {
             if (_processing || _currentPage <= 0) return;
-            _currentPage--;
-            ShowCurrentPage(true);
+            ScrollToPage(_currentPage - 1, 0.0, false);
         }
 
         private void GoNextPage()
         {
             if (_processing || _currentPage < 0 || _currentPage >= _loadedPages.Count - 1) return;
-            _currentPage++;
-            ShowCurrentPage(true);
+            ScrollToPage(_currentPage + 1, 0.0, false);
+        }
+
+        private void GoToPage(int pageIndex)
+        {
+            if (_processing || _loadedPages.Count == 0) return;
+            int clamped = Math.Max(0, Math.Min(_loadedPages.Count - 1, pageIndex));
+            ScrollToPage(clamped, 0.0, false);
         }
 
         private void ChangeZoom(double factor)
         {
-            if (_currentPage < 0) return;
+            if (_loadedPages.Count == 0) return;
             _fitWidth = false;
             double oldScale = _zoomScale;
             _zoomScale = Math.Max(0.28, Math.Min(4.0, _zoomScale * factor));
             if (Math.Abs(_zoomScale - oldScale) < 0.005) return;
-            RelayoutCurrentPage(true);
+            RelayoutDocument(true);
         }
 
         private void ToggleFitWidth()
         {
-            if (_currentPage < 0) return;
+            if (_loadedPages.Count == 0) return;
             _fitWidth = true;
             _canvas.ScrollX = 0;
-            RelayoutCurrentPage(true);
+            RelayoutDocument(true);
         }
 
         private void Canvas_WheelScroll(int delta)
         {
-            if (!_vScroll.Visible) return;
-            int step = Math.Max(48, (int)Math.Round(Math.Abs(delta) * 0.85));
-            int maxVal = MaxScrollY;
-            int newVal = Math.Max(0, Math.Min(maxVal, _canvas.ScrollY + (delta > 0 ? -step : step)));
-            if (newVal == _canvas.ScrollY) return;
-            _suppressScrollEvent = true;
-            _vScroll.Value = Math.Max(0, Math.Min(newVal, Math.Max(0, _vScroll.Maximum - _vScroll.LargeChange + 1)));
-            _suppressScrollEvent = false;
-            _canvas.ScrollY = newVal;
-            _canvas.Invalidate();
-            EnsureVisibleTilesAndPrefetch();
+            if (_slots.Count == 0 || MaxScrollYLong <= 0) return;
+            double maxY = MaxScrollYLong;
+            if (!_smoothActiveY)
+            {
+                _smoothCurY = _canvas.ScrollYLong;
+                _smoothTargetY = _canvas.ScrollYLong;
+            }
+            double notchPx = Math.Max(42.0, Math.Abs(delta) * 0.95);
+            _smoothTargetY += (delta > 0 ? -notchPx : notchPx);
+            if (_smoothTargetY < 0) _smoothTargetY = 0;
+            if (_smoothTargetY > maxY) _smoothTargetY = maxY;
+            _scrollDir = delta < 0 ? 1 : -1;
+            _smoothActiveY = true;
+            if (!_smoothScrollTimer.Enabled) _smoothScrollTimer.Start();
         }
 
         private void Canvas_WheelHScroll(int delta)
         {
             if (!_hScroll.Visible) return;
-            int step = Math.Max(48, (int)Math.Round(Math.Abs(delta) * 0.85));
-            int maxVal = MaxScrollX;
-            int newVal = Math.Max(0, Math.Min(maxVal, _canvas.ScrollX + (delta > 0 ? -step : step)));
-            if (newVal == _canvas.ScrollX) return;
-            _suppressScrollEvent = true;
-            _hScroll.Value = Math.Max(0, Math.Min(newVal, Math.Max(0, _hScroll.Maximum - _hScroll.LargeChange + 1)));
-            _suppressScrollEvent = false;
-            _canvas.ScrollX = newVal;
-            _canvas.Invalidate();
+            double maxX = MaxScrollX;
+            if (!_smoothActiveX)
+            {
+                _smoothCurX = _canvas.ScrollX;
+                _smoothTargetX = _canvas.ScrollX;
+            }
+            double notchPx = Math.Max(42.0, Math.Abs(delta) * 0.95);
+            _smoothTargetX += (delta > 0 ? -notchPx : notchPx);
+            if (_smoothTargetX < 0) _smoothTargetX = 0;
+            if (_smoothTargetX > maxX) _smoothTargetX = maxX;
+            _smoothActiveX = true;
+            if (!_smoothScrollTimer.Enabled) _smoothScrollTimer.Start();
         }
 
         private void Canvas_WheelZoom(int delta)
         {
-            if (_currentPage < 0) return;
+            if (_loadedPages.Count == 0) return;
             ChangeZoom(delta > 0 ? 1.15 : 1.0 / 1.15);
         }
 
         private void UpdateScrollbars()
         {
-            int cw = _canvas.ContentWidth;
-            int ch = _canvas.ContentHeight;
-            int vw = Math.Max(1, _canvas.ClientSize.Width);
-            int vh = Math.Max(1, _canvas.ClientSize.Height);
-
-            bool needV = ch > vh;
-            bool needH = cw > vw;
-
-            _vScroll.Visible = needV;
-            _hScroll.Visible = needH;
-            _scrollCorner.Visible = needV && needH;
-            if (_scrollCorner.Visible)
-                _scrollCorner.Location = new Point(_vScroll.Left, _hScroll.Top);
-
+            if (_updatingScrollbars) return;
+            _updatingScrollbars = true;
             _suppressScrollEvent = true;
-            if (needV)
+            try
             {
-                _vScroll.Minimum = 0;
-                _vScroll.LargeChange = Math.Max(1, vh);
-                _vScroll.SmallChange = 48;
-                _vScroll.Maximum = Math.Max(0, ch - 1);
-                int maxScrollY = Math.Max(0, ch - vh);
-                if (_canvas.ScrollY > maxScrollY) _canvas.ScrollY = maxScrollY;
-                if (_canvas.ScrollY < 0) _canvas.ScrollY = 0;
-                _vScroll.Value = Math.Max(0, Math.Min(maxScrollY, _canvas.ScrollY));
-            }
-            else
-            {
-                _canvas.ScrollY = 0;
-            }
+                int cw = _contentWidth;
+                long ch = _totalContentHeight;
+                int vw = Math.Max(1, _canvas.ClientSize.Width);
+                int vh = Math.Max(1, _canvas.ClientSize.Height);
+                bool needV = ch > vh;
+                bool needH = cw > vw;
 
-            if (needH)
-            {
-                _hScroll.Minimum = 0;
-                _hScroll.LargeChange = Math.Max(1, vw);
-                _hScroll.SmallChange = 48;
-                _hScroll.Maximum = Math.Max(0, cw - 1);
-                int maxScrollX = Math.Max(0, cw - vw);
-                if (_canvas.ScrollX > maxScrollX) _canvas.ScrollX = maxScrollX;
-                if (_canvas.ScrollX < 0) _canvas.ScrollX = 0;
-                _hScroll.Value = Math.Max(0, Math.Min(maxScrollX, _canvas.ScrollX));
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    _vScroll.Visible = needV;
+                    _hScroll.Visible = needH;
+                    _scrollCorner.Visible = needV && needH;
+                    vw = Math.Max(1, _canvas.ClientSize.Width);
+                    vh = Math.Max(1, _canvas.ClientSize.Height);
+                    bool nV = ch > vh;
+                    bool nH = cw > vw;
+                    if (nV == needV && nH == needH) break;
+                    needV = nV;
+                    needH = nH;
+                }
+                if (_scrollCorner.Visible)
+                    _scrollCorner.Location = new Point(_vScroll.Left, _hScroll.Top);
+
+                if (needV)
+                {
+                    long maxScrollYLong = Math.Max(0L, ch - vh);
+                    if (_canvas.ScrollYLong > maxScrollYLong) _canvas.ScrollYLong = maxScrollYLong;
+                    if (_canvas.ScrollYLong < 0) _canvas.ScrollYLong = 0;
+
+                    if (ch <= 1000000000L)
+                    {
+                        _vScrollScale = 1.0;
+                        _vScroll.Minimum = 0;
+                        _vScroll.LargeChange = Math.Max(1, vh);
+                        _vScroll.SmallChange = 48;
+                        _vScroll.Maximum = Math.Max(0, (int)ch - 1);
+                    }
+                    else
+                    {
+                        _vScrollScale = ch / 1000000000.0;
+                        _vScroll.Minimum = 0;
+                        _vScroll.LargeChange = Math.Max(1, (int)Math.Round(vh / _vScrollScale));
+                        _vScroll.SmallChange = 1;
+                        _vScroll.Maximum = 1000000000 - 1;
+                    }
+                    _vScroll.Value = DocYToVScrollValue(_canvas.ScrollYLong);
+                }
+                else
+                {
+                    _vScrollScale = 1.0;
+                    _canvas.ScrollYLong = 0;
+                }
+
+                if (needH)
+                {
+                    _hScroll.Minimum = 0;
+                    _hScroll.LargeChange = Math.Max(1, vw);
+                    _hScroll.SmallChange = 48;
+                    _hScroll.Maximum = Math.Max(0, cw - 1);
+                    int maxScrollX = Math.Max(0, cw - vw);
+                    if (_canvas.ScrollX > maxScrollX) _canvas.ScrollX = maxScrollX;
+                    if (_canvas.ScrollX < 0) _canvas.ScrollX = 0;
+                    _hScroll.Value = Math.Max(0, Math.Min(maxScrollX, _canvas.ScrollX));
+                }
+                else
+                {
+                    _canvas.ScrollX = 0;
+                }
             }
-            else
+            finally
             {
-                _canvas.ScrollX = 0;
+                _suppressScrollEvent = false;
+                _updatingScrollbars = false;
             }
-            _suppressScrollEvent = false;
         }
 
         private void UpdateUiState()
         {
             bool hasDoc = HasAnyPages;
-            _btnPrev.Enabled = hasDoc && !_processing && _currentPage > 0;
-            _btnNext.Enabled = hasDoc && !_processing && _currentPage < _loadedPages.Count - 1;
+            _topPageNav.SetState(hasDoc ? (_currentPage + 1) : 0, _loadedPages.Count, hasDoc && !_processing && !_gridMode);
             _btnZoomOut.Enabled = hasDoc && !_processing;
             _btnZoomIn.Enabled = hasDoc && !_processing;
             _btnZoomFit.Enabled = hasDoc && !_processing;
@@ -6866,8 +8410,9 @@ namespace PdfSplitApp
                 _btnUndo.Enabled = false;
                 _btnRedo.Enabled = false;
                 _btnClearPage.Enabled = false;
-                _lblPageInfo.Text = "No PDF loaded";
+                _lblDocStats.Text = "No PDF loaded";
                 UpdateSplitHintsInfo();
+                UpdateTopBarResponsiveLayout();
                 return;
             }
 
@@ -6887,34 +8432,38 @@ namespace PdfSplitApp
                 }
             }
 
+            int editPg = (_canvas != null && _canvas.EditPageIndex >= 0 && _canvas.EditPageIndex < _loadedPages.Count)
+                ? _canvas.EditPageIndex : _currentPage;
             var curSt = GetOrCreateState(_currentPage);
             curSt.EnsureSync();
+            var editSt = (editPg == _currentPage) ? curSt : GetOrCreateState(editPg);
+            editSt.EnsureSync();
             int pageCuts = curSt.Cuts.Count;
             string delSuffix = totalDeleted > 0 ? ("  •  " + totalDeleted + " deleted") : "";
             string srcSuffix = activeDocs.Count > 1 ? ("  •  " + activeDocs.Count + " files") : "";
 
             if (_gridMode)
             {
-                _lblPageInfo.Text = string.Format(
-                    "Grid View: {0} card{1}    •    Output: {2} page{3}{4}{5}",
+                _lblDocStats.Text = string.Format(
+                    "Grid: {0} card{1}  •  Output: {2} page{3}{4}{5}",
                     _customOrder.Count, _customOrder.Count == 1 ? "" : "s",
                     totalOut, totalOut == 1 ? "" : "s",
                     delSuffix, srcSuffix);
             }
             else
             {
-                _lblPageInfo.Text = string.Format(
-                    "Page {0} / {1}    •    {2} cut{3}    •    Output: {4} page{5}{6}{7}",
-                    _currentPage + 1, _loadedPages.Count,
+                _lblDocStats.Text = string.Format(
+                    "{0} cut{1}  •  Output: {2} page{3}{4}{5}",
                     pageCuts, pageCuts == 1 ? "" : "s",
                     totalOut, totalOut == 1 ? "" : "s",
                     delSuffix, srcSuffix);
             }
 
-            _btnUndo.Enabled = !_processing && ((_gridMode && _gridUndo.Count > 0) || (!_gridMode && GetUndoStack(_currentPage).Count > 0));
-            _btnRedo.Enabled = !_processing && ((_gridMode && _gridRedo.Count > 0) || (!_gridMode && GetRedoStack(_currentPage).Count > 0));
-            _btnClearPage.Enabled = !_processing && (pageCuts > 0 || curSt.SliceRotations[0] != 0 || curSt.SliceDeleted[0] || !curSt.SliceCrops[0].IsZero || (curSt.Annotations != null && curSt.Annotations.HasAny));
+            _btnUndo.Enabled = !_processing && ((_gridMode && _gridUndo.Count > 0) || (!_gridMode && (GetUndoStack(editPg).Count > 0 || GetUndoStack(_currentPage).Count > 0)));
+            _btnRedo.Enabled = !_processing && ((_gridMode && _gridRedo.Count > 0) || (!_gridMode && (GetRedoStack(editPg).Count > 0 || GetRedoStack(_currentPage).Count > 0)));
+            _btnClearPage.Enabled = !_processing && (editSt.Cuts.Count > 0 || editSt.SliceRotations[0] != 0 || editSt.SliceDeleted[0] || !editSt.SliceCrops[0].IsZero || (editSt.Annotations != null && editSt.Annotations.HasAny));
             UpdateSplitHintsInfo();
+            UpdateTopBarResponsiveLayout();
         }
 
         private static Button MakeCompPill(string text, Color bg, Color fg, Color border)
@@ -6998,17 +8547,13 @@ namespace PdfSplitApp
                 PdfSizeAnalysis analysis = null;
                 try { analysis = PdfLosslessSplitter.AnalyzeMultiSourceSize(srcSnap, pgSnap); }
                 catch { analysis = null; }
-                if (IsDisposed || gen != Volatile.Read(ref _sizeAnalyzeGen) || analysis == null) return;
-                try
+                if (IsDisposed || !IsHandleCreated || gen != Volatile.Read(ref _sizeAnalyzeGen) || analysis == null) return;
+                SafeBeginInvoke(() =>
                 {
-                    BeginInvoke((Action)(() =>
-                    {
-                        if (IsDisposed || gen != Volatile.Read(ref _sizeAnalyzeGen)) return;
-                        _sizeAnalysis = analysis;
-                        UpdateSizePillDisplay();
-                    }));
-                }
-                catch { }
+                    if (IsDisposed || gen != Volatile.Read(ref _sizeAnalyzeGen)) return;
+                    _sizeAnalysis = analysis;
+                    UpdateSizePillDisplay();
+                });
             });
         }
 
@@ -7203,53 +8748,88 @@ namespace PdfSplitApp
             }
         }
 
-        private void StartTargetSizeProcessing(string outPath, long targetBytes)
+        private bool BuildExportSnapshot(out Dictionary<int, MultiSourceDocInput> srcInputs,
+            out List<MultiSourcePageSpec> pageSpecs, out List<PageSliceKey> orderCopy, out string errorMsg,
+            int syntheticBaseId, bool silentMode)
         {
-            if (_processing || !HasAnyPages) return;
+            srcInputs = new Dictionary<int, MultiSourceDocInput>();
+            pageSpecs = new List<MultiSourcePageSpec>();
+            orderCopy = null;
+            errorMsg = null;
+
             SyncCustomOrder();
-            var srcInputs = new Dictionary<int, MultiSourceDocInput>();
-            var pageSpecs = new List<MultiSourcePageSpec>();
-            int synDocId = -2000;
+            var usedPageIndices = new HashSet<int>();
+            int keptTotal = 0;
             foreach (var k in _customOrder)
             {
                 if (k.PageIndex < 0 || k.PageIndex >= _loadedPages.Count) continue;
-                var lp = _loadedPages[k.PageIndex];
                 var st = GetOrCreateState(k.PageIndex);
+                if (k.SliceIndex >= 0 && k.SliceIndex < st.SliceDeleted.Count && !st.SliceDeleted[k.SliceIndex])
+                {
+                    usedPageIndices.Add(k.PageIndex);
+                    keptTotal++;
+                }
+            }
+            if (keptTotal == 0)
+            {
+                if (silentMode) _btnSave.FlashError();
+                errorMsg = "Saare pages/sections delete ho chuke hain!\nOutput ke liye kam se kam 1 section Restore karein ya Undo (Ctrl+Z) dabayein.";
+                return false;
+            }
+
+            int synDocId = syntheticBaseId;
+            foreach (int pIdx in usedPageIndices)
+            {
+                var lp = _loadedPages[pIdx];
+                var st = GetOrCreateState(pIdx);
                 SourceDocument sd;
                 if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd)) continue;
-                if (pageSpecs.Exists(ps => ps.GlobalPageIndex == k.PageIndex)) continue;
 
-                // Ensure Permanent Redact pages stay permanently flattened even during Target KB/MB compression!
+                // Permanent Redact Mode: NEVER silently fall back to unredacted vector text if flattening fails!
                 if (!lp.IsImage && st.Annotations != null && st.Annotations.HasErasers && st.Annotations.FlattenRedacted)
                 {
                     double vw = Math.Max(1.0, lp.Info.VisualWidthPts);
                     double vh = Math.Max(1.0, lp.Info.VisualHeightPts);
                     int targetW = Math.Min(2600, Math.Max(1000, (int)Math.Round(vw * 240.0 / 72.0)));
-                    var fullCard = new GridCardModel { Key = new PageSliceKey(k.PageIndex, 0), YTopPts = 0, YBotPts = vh, PageWidthPts = vw, Crop = new CropInsets() };
-                    using (Bitmap flatBmp = RenderSliceBitmapAtWidth(fullCard, targetW, 4200))
+                    var fullCard = new GridCardModel
                     {
-                        if (flatBmp != null)
+                        Key = new PageSliceKey(pIdx, 0),
+                        YTopPts = 0, YBotPts = vh, PageWidthPts = vw, Crop = new CropInsets()
+                    };
+                    Bitmap flatBmp = null;
+                    byte[] jpgBytes = null;
+                    try
+                    {
+                        flatBmp = RenderSliceBitmapAtWidth(fullCard, targetW, 4200);
+                        if (flatBmp != null) jpgBytes = EncodeBitmapAsJpeg(flatBmp, 92L);
+                        if (flatBmp == null || jpgBytes == null || jpgBytes.Length == 0)
                         {
-                            byte[] jpgBytes = EncodeBitmapAsJpeg(flatBmp, 92L);
-                            int sid = synDocId--;
-                            srcInputs[sid] = new MultiSourceDocInput
-                            {
-                                DocId = sid, IsImage = true, Bytes = jpgBytes, IsJpeg = true,
-                                PixelWidth = flatBmp.Width, PixelHeight = flatBmp.Height, JpegComponents = 3
-                            };
-                            pageSpecs.Add(new MultiSourcePageSpec
-                            {
-                                GlobalPageIndex = k.PageIndex, SourceDocId = sid, LocalPageIndex = 0,
-                                IsImage = true, ImageWidthPts = vw, ImageHeightPts = vh, BaseRotate = 0,
-                                SplitSpec = new PageSplitSpec
-                                {
-                                    Cuts = new List<double>(st.Cuts), SliceRotations = new List<int>(st.SliceRotations),
-                                    SliceDeleted = new List<bool>(st.SliceDeleted), SliceCrops = new List<CropInsets>(st.SliceCrops)
-                                },
-                                Annotations = null
-                            });
-                            continue;
+                            errorMsg = "Page " + (pIdx + 1) + " par Permanent Redact flatten fail ho gaya. Security ke liye export rok diya gaya hai (unredacted text save nahi kiya gaya).";
+                            return false;
                         }
+                        int sid = synDocId--;
+                        srcInputs[sid] = new MultiSourceDocInput
+                        {
+                            DocId = sid, IsImage = true, Bytes = jpgBytes, IsJpeg = true,
+                            PixelWidth = flatBmp.Width, PixelHeight = flatBmp.Height, JpegComponents = 3,
+                            ExifRotate = 0, ExifFlipped = false
+                        };
+                        pageSpecs.Add(new MultiSourcePageSpec
+                        {
+                            GlobalPageIndex = pIdx, SourceDocId = sid, LocalPageIndex = 0,
+                            IsImage = true, ImageWidthPts = vw, ImageHeightPts = vh, BaseRotate = 0,
+                            SplitSpec = new PageSplitSpec
+                            {
+                                Cuts = new List<double>(st.Cuts), SliceRotations = new List<int>(st.SliceRotations),
+                                SliceDeleted = new List<bool>(st.SliceDeleted), SliceCrops = new List<CropInsets>(st.SliceCrops)
+                            },
+                            Annotations = null
+                        });
+                        continue;
+                    }
+                    finally
+                    {
+                        if (flatBmp != null) flatBmp.Dispose();
                     }
                 }
 
@@ -7264,7 +8844,7 @@ namespace PdfSplitApp
                 }
                 pageSpecs.Add(new MultiSourcePageSpec
                 {
-                    GlobalPageIndex = k.PageIndex, SourceDocId = lp.SourceDocId, LocalPageIndex = lp.LocalPageIndex,
+                    GlobalPageIndex = pIdx, SourceDocId = lp.SourceDocId, LocalPageIndex = lp.LocalPageIndex,
                     IsImage = lp.IsImage, ImageWidthPts = lp.IsImage ? sd.DefaultWidthPts : 0, ImageHeightPts = lp.IsImage ? sd.DefaultHeightPts : 0,
                     BaseRotate = lp.BaseRotate,
                     SplitSpec = new PageSplitSpec
@@ -7275,7 +8855,23 @@ namespace PdfSplitApp
                     Annotations = (st.Annotations != null && st.Annotations.HasAny) ? st.Annotations.Clone() : null
                 });
             }
-            var orderCopy = new List<PageSliceKey>(_customOrder);
+
+            orderCopy = new List<PageSliceKey>(_customOrder);
+            return true;
+        }
+
+        private void StartTargetSizeProcessing(string outPath, long targetBytes)
+        {
+            if (_processing || !HasAnyPages) return;
+            Dictionary<int, MultiSourceDocInput> srcInputs;
+            List<MultiSourcePageSpec> pageSpecs;
+            List<PageSliceKey> orderCopy;
+            string snapErr;
+            if (!BuildExportSnapshot(out srcInputs, out pageSpecs, out orderCopy, out snapErr, -2000, false))
+            {
+                MessageBox.Show(this, snapErr, "Export Stopped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             long orig = _sizeAnalysis != null ? _sizeAnalysis.OriginalBytes : 0;
             var docSnap = SnapshotWinrtDocs();
             var rasterizer = BuildWinrtPageRasterizer(docSnap);
@@ -7293,48 +8889,39 @@ namespace PdfSplitApp
                     int q, md;
                     PdfLosslessSplitter.BuildMultiSourcePdfToTargetSize(srcInputs, pageSpecs, orderCopy, outPath, targetBytes, rasterizer, (cur, tot) =>
                     {
-                        if (!IsDisposed)
+                        SafeBeginInvoke(() =>
                         {
-                            BeginInvoke((Action)(() =>
-                            {
-                                if (!IsDisposed) SetStatus(string.Format("Target compressing {0}/{1}...", cur, tot), Color.FromArgb(29, 78, 216));
-                            }));
-                        }
+                            if (!IsDisposed) SetStatus(string.Format("Target compressing {0}/{1}...", cur, tot), Color.FromArgb(29, 78, 216));
+                        });
                     }, out q, out md);
                     sw.Stop();
                     long outSz = 0;
                     try { outSz = new FileInfo(outPath).Length; } catch { }
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            ResumeBgPrefetch();
-                            Cursor = Cursors.Default;
-                            _btnSaveAs.FlashSaved(false);
-                            UpdateUiState();
-                            int sp = orig > 0 ? Math.Max(0, (int)Math.Round((orig - outSz) * 100.0 / orig)) : 0;
-                            string qLbl = q >= 100 ? "Lossless (0% loss)" : ("Q" + q + (md > 0 ? (" · " + md + "px") : " · same px"));
-                            SetStatus(string.Format("Saved {0}: {1} (−{2}% saved · {3}) • {4} ms",
-                                Path.GetFileName(outPath), FormatBytesSmart(outSz), sp, qLbl, sw.ElapsedMilliseconds),
-                                outSz <= targetBytes ? Color.FromArgb(21, 128, 61) : Color.FromArgb(146, 64, 14));
-                        }));
-                    }
+                        _processing = false;
+                        ResumeBgPrefetch();
+                        Cursor = Cursors.Default;
+                        _btnSaveAs.FlashSaved(false);
+                        UpdateUiState();
+                        int sp = orig > 0 ? Math.Max(0, (int)Math.Round((orig - outSz) * 100.0 / orig)) : 0;
+                        string qLbl = q >= 100 ? "Lossless (0% loss)" : ("Q" + q + (md > 0 ? (" · " + md + "px") : " · same px"));
+                        SetStatus(string.Format("Saved {0}: {1} (−{2}% saved · {3}) • {4} ms",
+                            Path.GetFileName(outPath), FormatBytesSmart(outSz), sp, qLbl, sw.ElapsedMilliseconds),
+                            outSz <= targetBytes ? Color.FromArgb(21, 128, 61) : Color.FromArgb(146, 64, 14));
+                    });
                 }
                 catch (Exception ex)
                 {
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            ResumeBgPrefetch();
-                            Cursor = Cursors.Default;
-                            UpdateUiState();
-                            SetStatus("Compression failed!", Color.FromArgb(185, 28, 28));
-                            MessageBox.Show(this, "Compress error:\n\n" + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }));
-                    }
+                        _processing = false;
+                        ResumeBgPrefetch();
+                        Cursor = Cursors.Default;
+                        UpdateUiState();
+                        SetStatus("Compression failed!", Color.FromArgb(185, 28, 28));
+                        MessageBox.Show(this, "Compress error:\n\n" + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    });
                 }
             });
         }
@@ -7390,40 +8977,15 @@ namespace PdfSplitApp
                 outPath = sfd.FileName;
             }
 
-            SyncCustomOrder();
-            var srcInputs = new Dictionary<int, MultiSourceDocInput>();
-            var pageSpecs = new List<MultiSourcePageSpec>();
-            foreach (var k in _customOrder)
+            Dictionary<int, MultiSourceDocInput> srcInputs;
+            List<MultiSourcePageSpec> pageSpecs;
+            List<PageSliceKey> orderCopy;
+            string snapErr;
+            if (!BuildExportSnapshot(out srcInputs, out pageSpecs, out orderCopy, out snapErr, -3000, false))
             {
-                if (k.PageIndex < 0 || k.PageIndex >= _loadedPages.Count) continue;
-                var lp = _loadedPages[k.PageIndex];
-                var st = GetOrCreateState(k.PageIndex);
-                SourceDocument sd;
-                if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd)) continue;
-                if (pageSpecs.Exists(ps => ps.GlobalPageIndex == k.PageIndex)) continue;
-                if (!srcInputs.ContainsKey(sd.DocId))
-                {
-                    srcInputs[sd.DocId] = new MultiSourceDocInput
-                    {
-                        DocId = sd.DocId, IsImage = sd.IsImage, Bytes = sd.RawBytes, IsJpeg = sd.IsJpeg,
-                        PixelWidth = sd.PixelWidth, PixelHeight = sd.PixelHeight, JpegComponents = sd.JpegComponents,
-                        ExifRotate = sd.ExifRotate, ExifFlipped = sd.ExifFlipped
-                    };
-                }
-                pageSpecs.Add(new MultiSourcePageSpec
-                {
-                    GlobalPageIndex = k.PageIndex, SourceDocId = lp.SourceDocId, LocalPageIndex = lp.LocalPageIndex,
-                    IsImage = lp.IsImage, ImageWidthPts = lp.IsImage ? sd.DefaultWidthPts : 0, ImageHeightPts = lp.IsImage ? sd.DefaultHeightPts : 0,
-                    BaseRotate = lp.BaseRotate,
-                    SplitSpec = new PageSplitSpec
-                    {
-                        Cuts = new List<double>(st.Cuts), SliceRotations = new List<int>(st.SliceRotations),
-                        SliceDeleted = new List<bool>(st.SliceDeleted), SliceCrops = new List<CropInsets>(st.SliceCrops)
-                    },
-                    Annotations = (st.Annotations != null && st.Annotations.HasAny) ? st.Annotations.Clone() : null
-                });
+                MessageBox.Show(this, snapErr, "Export Stopped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
-            var orderCopy = new List<PageSliceKey>(_customOrder);
 
             _processing = true;
             Cursor = Cursors.WaitCursor;
@@ -7442,34 +9004,28 @@ namespace PdfSplitApp
                     sw.Stop();
                     long sz = 0;
                     try { sz = new FileInfo(outPath).Length; } catch { }
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            Cursor = Cursors.Default;
-                            UpdateUiState();
-                            SetStatus(string.Format("🔒 Protected PDF saved: {0} ({1}) • {2} ms",
-                                Path.GetFileName(outPath), FormatBytesSmart(sz), sw.ElapsedMilliseconds), Color.FromArgb(180, 83, 9));
-                            MessageBox.Show(this,
-                                "Password successfully set ho gaya!\n\nFile: " + outPath + "\nSize: " + FormatBytesSmart(sz) + "\nEncryption: 128-bit PDF Standard",
-                                "PDF Protected", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        }));
-                    }
+                        _processing = false;
+                        Cursor = Cursors.Default;
+                        UpdateUiState();
+                        SetStatus(string.Format("🔒 Protected PDF saved: {0} ({1}) • {2} ms",
+                            Path.GetFileName(outPath), FormatBytesSmart(sz), sw.ElapsedMilliseconds), Color.FromArgb(180, 83, 9));
+                        MessageBox.Show(this,
+                            "Password successfully set ho gaya!\n\nFile: " + outPath + "\nSize: " + FormatBytesSmart(sz) + "\nEncryption: 128-bit PDF Standard",
+                            "PDF Protected", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    });
                 }
                 catch (Exception ex)
                 {
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            Cursor = Cursors.Default;
-                            UpdateUiState();
-                            SetStatus("Protect failed!", Color.FromArgb(185, 28, 28));
-                            MessageBox.Show(this, "Password set nahi ho saka:\n\n" + ex.Message, "Protect Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }));
-                    }
+                        _processing = false;
+                        Cursor = Cursors.Default;
+                        UpdateUiState();
+                        SetStatus("Protect failed!", Color.FromArgb(185, 28, 28));
+                        MessageBox.Show(this, "Password set nahi ho saka:\n\n" + ex.Message, "Protect Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    });
                 }
                 finally
                 {
@@ -7495,7 +9051,15 @@ namespace PdfSplitApp
                 }
             }
 
-            if (!PdfSecurity.IsFileEncrypted(inPath))
+            bool isEnc;
+            string encErr;
+            if (!PdfSecurity.TryCheckFileEncrypted(inPath, out isEnc, out encErr))
+            {
+                MessageBox.Show(this, "PDF padhi nahi ja saki:\n\n" + encErr,
+                    "Read Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (!isEnc)
             {
                 MessageBox.Show(this, "Ye PDF pehle se unlocked hai (isme koi password nahi laga hai).",
                     "Already Unlocked", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -7537,35 +9101,29 @@ namespace PdfSplitApp
                     sw.Stop();
                     long sz = 0;
                     try { sz = new FileInfo(outPath).Length; } catch { }
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            Cursor = Cursors.Default;
-                            UpdateUiState();
-                            SetStatus(string.Format("🔓 Unlocked PDF saved: {0} ({1}) • {2} ms",
-                                Path.GetFileName(outPath), FormatBytesSmart(sz), sw.ElapsedMilliseconds), Color.FromArgb(21, 128, 61));
-                            var dr = MessageBox.Show(this,
-                                "Password successfully remove ho gaya!\n\nFile: " + outPath + "\n\nKya is unlocked PDF ko abhi editor me open karein?",
-                                "PDF Unlocked", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                            if (dr == DialogResult.Yes) LoadPdfFile(outPath);
-                        }));
-                    }
+                        _processing = false;
+                        Cursor = Cursors.Default;
+                        UpdateUiState();
+                        SetStatus(string.Format("🔓 Unlocked PDF saved: {0} ({1}) • {2} ms",
+                            Path.GetFileName(outPath), FormatBytesSmart(sz), sw.ElapsedMilliseconds), Color.FromArgb(21, 128, 61));
+                        var dr = MessageBox.Show(this,
+                            "Password successfully remove ho gaya!\n\nFile: " + outPath + "\n\nKya is unlocked PDF ko abhi editor me open karein?",
+                            "PDF Unlocked", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                        if (dr == DialogResult.Yes) LoadPdfFile(outPath);
+                    });
                 }
                 catch (Exception ex)
                 {
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            Cursor = Cursors.Default;
-                            UpdateUiState();
-                            SetStatus("Unlock failed!", Color.FromArgb(185, 28, 28));
-                            MessageBox.Show(this, ex.Message, "Unlock Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }));
-                    }
+                        _processing = false;
+                        Cursor = Cursors.Default;
+                        UpdateUiState();
+                        SetStatus("Unlock failed!", Color.FromArgb(185, 28, 28));
+                        MessageBox.Show(this, ex.Message, "Unlock Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    });
                 }
             });
         }
@@ -7659,132 +9217,15 @@ namespace PdfSplitApp
         {
             if (_processing || !HasAnyPages) return;
 
-            SyncCustomOrder();
-            var usedPageIndices = new HashSet<int>();
-            int keptTotal = 0;
-            foreach (var k in _customOrder)
+            Dictionary<int, MultiSourceDocInput> srcInputs;
+            List<MultiSourcePageSpec> pageSpecs;
+            List<PageSliceKey> orderCopy;
+            string snapErr;
+            if (!BuildExportSnapshot(out srcInputs, out pageSpecs, out orderCopy, out snapErr, -1000, silentMode))
             {
-                if (k.PageIndex < 0 || k.PageIndex >= _loadedPages.Count) continue;
-                var st = GetOrCreateState(k.PageIndex);
-                if (k.SliceIndex >= 0 && k.SliceIndex < st.SliceDeleted.Count && !st.SliceDeleted[k.SliceIndex])
-                {
-                    usedPageIndices.Add(k.PageIndex);
-                    keptTotal++;
-                }
-            }
-
-            if (keptTotal == 0)
-            {
-                if (silentMode) _btnSave.FlashError();
-                MessageBox.Show(this,
-                    "Saare pages/sections delete ho chuke hain!\nOutput ke liye kam se kam 1 section Restore karein ya Undo (Ctrl+Z) dabayein.",
-                    "No Pages Left", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, snapErr, "Export Stopped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-
-            // Build immutable snapshot for thread-safe blazing-fast export
-            var srcInputs = new Dictionary<int, MultiSourceDocInput>();
-            var pageSpecs = new List<MultiSourcePageSpec>(usedPageIndices.Count);
-            int syntheticDocId = -1000;
-            foreach (int pIdx in usedPageIndices)
-            {
-                var lp = _loadedPages[pIdx];
-                var st = GetOrCreateState(pIdx);
-                SourceDocument sd;
-                if (!_sourceDocs.TryGetValue(lp.SourceDocId, out sd)) continue;
-
-                // Permanent Redact Mode (Adobe Acrobat Pro "Apply Redactions" equivalent):
-                // Flatten ONLY this page at crisp 240 DPI JPEG so original PDF text/element bytes underneath are 100% destroyed!
-                if (!lp.IsImage && st.Annotations != null && st.Annotations.HasErasers && st.Annotations.FlattenRedacted)
-                {
-                    double vw = Math.Max(1.0, lp.Info.VisualWidthPts);
-                    double vh = Math.Max(1.0, lp.Info.VisualHeightPts);
-                    int targetW = Math.Min(2600, Math.Max(1000, (int)Math.Round(vw * 240.0 / 72.0)));
-                    var fullCard = new GridCardModel
-                    {
-                        Key = new PageSliceKey(pIdx, 0),
-                        YTopPts = 0,
-                        YBotPts = vh,
-                        PageWidthPts = vw,
-                        Crop = new CropInsets()
-                    };
-                    using (Bitmap flatBmp = RenderSliceBitmapAtWidth(fullCard, targetW, 4200))
-                    {
-                        if (flatBmp != null)
-                        {
-                            byte[] jpgBytes = EncodeBitmapAsJpeg(flatBmp, 92L);
-                            int synId = syntheticDocId--;
-                            srcInputs[synId] = new MultiSourceDocInput
-                            {
-                                DocId = synId,
-                                IsImage = true,
-                                Bytes = jpgBytes,
-                                IsJpeg = true,
-                                PixelWidth = flatBmp.Width,
-                                PixelHeight = flatBmp.Height,
-                                JpegComponents = 3,
-                                ExifRotate = 0,
-                                ExifFlipped = false
-                            };
-                            pageSpecs.Add(new MultiSourcePageSpec
-                            {
-                                GlobalPageIndex = pIdx,
-                                SourceDocId = synId,
-                                LocalPageIndex = 0,
-                                IsImage = true,
-                                ImageWidthPts = vw,
-                                ImageHeightPts = vh,
-                                BaseRotate = 0,
-                                SplitSpec = new PageSplitSpec
-                                {
-                                    Cuts = new List<double>(st.Cuts),
-                                    SliceRotations = new List<int>(st.SliceRotations),
-                                    SliceDeleted = new List<bool>(st.SliceDeleted),
-                                    SliceCrops = new List<CropInsets>(st.SliceCrops)
-                                },
-                                Annotations = null
-                            });
-                            continue;
-                        }
-                    }
-                }
-
-                if (!srcInputs.ContainsKey(sd.DocId))
-                {
-                    srcInputs[sd.DocId] = new MultiSourceDocInput
-                    {
-                        DocId = sd.DocId,
-                        IsImage = sd.IsImage,
-                        Bytes = sd.RawBytes,
-                        IsJpeg = sd.IsJpeg,
-                        PixelWidth = sd.PixelWidth,
-                        PixelHeight = sd.PixelHeight,
-                        JpegComponents = sd.JpegComponents,
-                        ExifRotate = sd.ExifRotate,
-                        ExifFlipped = sd.ExifFlipped
-                    };
-                }
-                pageSpecs.Add(new MultiSourcePageSpec
-                {
-                    GlobalPageIndex = pIdx,
-                    SourceDocId = lp.SourceDocId,
-                    LocalPageIndex = lp.LocalPageIndex,
-                    IsImage = lp.IsImage,
-                    ImageWidthPts = lp.IsImage ? sd.DefaultWidthPts : 0,
-                    ImageHeightPts = lp.IsImage ? sd.DefaultHeightPts : 0,
-                    BaseRotate = lp.BaseRotate,
-                    SplitSpec = new PageSplitSpec
-                    {
-                        Cuts = new List<double>(st.Cuts),
-                        SliceRotations = new List<int>(st.SliceRotations),
-                        SliceDeleted = new List<bool>(st.SliceDeleted),
-                        SliceCrops = new List<CropInsets>(st.SliceCrops)
-                    },
-                    Annotations = (st.Annotations != null && st.Annotations.HasAny) ? st.Annotations.Clone() : null
-                });
-            }
-
-            var orderCopy = new List<PageSliceKey>(_customOrder);
             long savedVersion = _editVersion;
             bool isAdaptiveLossy = (compressPreset == PdfCompressPreset.Light || compressPreset == PdfCompressPreset.Balanced ||
                                     compressPreset == PdfCompressPreset.Medium || compressPreset == PdfCompressPreset.Smallest);
@@ -7806,13 +9247,13 @@ namespace PdfSplitApp
                     int achQ = 100, achMd = 0, achVec = 0;
                     Action<int, int> prog = (cur, tot) =>
                     {
-                        if (!IsDisposed && !silentMode)
+                        if (!silentMode)
                         {
-                            BeginInvoke((Action)(() =>
+                            SafeBeginInvoke(() =>
                             {
                                 if (!IsDisposed)
                                     SetStatus(string.Format(compressPreset != PdfCompressPreset.None ? "Optimizing {0}/{1}..." : "Saving {0}/{1}...", cur, tot), Color.FromArgb(29, 78, 216));
-                            }));
+                            });
                         }
                     };
                     if (isAdaptiveLossy)
@@ -7826,27 +9267,23 @@ namespace PdfSplitApp
                         outPages = PdfLosslessSplitter.BuildMultiSourcePdf(srcInputs, pageSpecs, orderCopy, outPath, prog, compressPreset);
                     }
                     sw.Stop();
-                    if (!IsDisposed)
-                        BeginInvoke((Action)(() => OnSplitSuccess(outPath, outPages, sw.ElapsedMilliseconds, silentMode, savedVersion, compressPreset, achQ, achMd, achVec)));
+                    SafeBeginInvoke(() => OnSplitSuccess(outPath, outPages, sw.ElapsedMilliseconds, silentMode, savedVersion, compressPreset, achQ, achMd, achVec));
                 }
                 catch (Exception ex)
                 {
-                    if (!IsDisposed)
+                    SafeBeginInvoke(() =>
                     {
-                        BeginInvoke((Action)(() =>
-                        {
-                            _processing = false;
-                            ResumeBgPrefetch();
-                            if (silentMode) _btnSave.FlashError();
-                            else Cursor = Cursors.Default;
-                            SetStatus("Save failed!", Color.FromArgb(185, 28, 28));
-                            UpdateUiState();
-                            string msg = ex.Message;
-                            if (ex is IOException || ex is UnauthorizedAccessException)
-                                msg += "\n\nAgar ye PDF kisi aur app (Adobe Reader / Browser) me khula hai, to pehle use band karein ya Save As se save karein.";
-                            MessageBox.Show(this, "PDF save nahi ho saka:\n\n" + msg, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }));
-                    }
+                        _processing = false;
+                        ResumeBgPrefetch();
+                        if (silentMode) _btnSave.FlashError();
+                        else Cursor = Cursors.Default;
+                        SetStatus("Save failed!", Color.FromArgb(185, 28, 28));
+                        UpdateUiState();
+                        string msg = ex.Message;
+                        if (ex is IOException || ex is UnauthorizedAccessException)
+                            msg += "\n\nAgar ye PDF kisi aur app (Adobe Reader / Browser) me khula hai, to pehle use band karein ya Save As se save karein.";
+                        MessageBox.Show(this, "PDF save nahi ho saka:\n\n" + msg, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    });
                 }
             });
         }
@@ -8065,6 +9502,9 @@ namespace PdfSplitApp
         private bool _showA4PortraitHints = false;
         private bool _showA4LandscapeHints = false;
 
+        private List<PageLayoutSlot> _slots = new List<PageLayoutSlot>();
+        private long _totalContentH = 0;
+        private int _contentW = 0;
         private PageRenderSource _source;
         private int _pageIndex = -1;
         private double _pdfW = 0;
@@ -8074,18 +9514,24 @@ namespace PdfSplitApp
         private PageEditState _state = new PageEditState();
 
         public Func<int, TileDef, int, Action<Bitmap>, bool> TileDrawer;
+        public Func<int, PageEditState> StateProvider;
+        public Func<int, RectangleF, Bitmap> HighResRegionCapturerForPage;
 
         public int ScrollX = 0;
-        public int ScrollY = 0;
+        public long ScrollYLong = 0;
+        public int ScrollY { get { return (int)Math.Min(int.MaxValue, Math.Max(0L, ScrollYLong)); } set { ScrollYLong = Math.Max(0L, value); } }
+        public int EditPageIndex { get { return _pageIndex; } }
 
         private enum SliceBtnKind { None, RotateCCW, RotateCW, Delete, Restore }
         private struct SliceBtnRect
         {
+            public int PageIndex;
             public int SliceIndex;
             public SliceBtnKind Kind;
             public RectangleF Rect;
         }
         private readonly List<SliceBtnRect> _activeButtons = new List<SliceBtnRect>();
+        private int _hoverBtnPage = -1;
         private int _hoverBtnSlice = -1;
         private SliceBtnKind _hoverBtnKind = SliceBtnKind.None;
 
@@ -8100,6 +9546,7 @@ namespace PdfSplitApp
         private int _cropHoverSlice = -1;
         private CropHandle _cropHoverHandle = CropHandle.None;
 
+        private int _hoverPageIndex = -1;
         private int _hoverIndex = -1;
         private int _dragIndex = -1;
         private double _dragOrigY = 0;
@@ -8110,9 +9557,9 @@ namespace PdfSplitApp
         public event Action<double> OnAddLine;
         public event Action<int> OnDeleteLine;
         public event Action<int, double, double> OnMoveLineCommit;
-        public event Action<int, int> OnRotateSlice;
-        public event Action<int> OnDeleteSlice;
-        public event Action<int> OnRestoreSlice;
+        public event Action<int, int, int> OnRotateSlice;
+        public event Action<int, int> OnDeleteSlice;
+        public event Action<int, int> OnRestoreSlice;
         public event Action<PageEditState, int, CropInsets, bool> OnCropCommit;
         public event Action<PageEditState> OnAnnotationCommit;
         public event Action<TextAnnotation, SymbolAnnotation> OnSelectedAnnotationChanged;
@@ -8120,9 +9567,11 @@ namespace PdfSplitApp
         public event Action<WhiteoutRect> OnWhiteoutSelected;
         public event Action<ImageAnnotation, bool> OnAreaCopied;
         public event Action<ImageAnnotation> OnImageSelected;
+        public event Action<float> OnImageRotationChanged;
+        public event Action<int> OnActiveEditPageChanged;
         public event Action<string[], Point> OnExternalImagesDropped;
+        public event Action<string[]> OnExternalPdfDropped;
         public event Action<string> OnImageAction;
-        public Func<RectangleF, Bitmap> HighResRegionCapturer;
         public event Action OnOpenRequested;
         public event Action<int> OnWheelScroll;
         public event Action<int> OnWheelHScroll;
@@ -8171,6 +9620,13 @@ namespace PdfSplitApp
         private bool _draggingStroke = false;
         private bool _draggingWhiteout = false;
         private bool _draggingImage = false;
+        private bool _rotatingImage = false;
+        private float _rotOrigDeg = 0f;
+        private float _rotAccumDeg = 0f;
+        private float _rotLastPointerDeg = 0f;
+        private PointF _rotCenterScreen;
+        private PointF _rotHandleCenterPt = PointF.Empty;
+        private bool _hoverRotHandle = false;
         private int _resizingWoCorner = -1; // 0=TL,1=TR,2=BR,3=BL
         private int _resizingImgCorner = -1;
         private bool _resizingSym = false;
@@ -8179,6 +9635,8 @@ namespace PdfSplitApp
         private WhiteoutRect _activeWhiteout;
         private RectangleF _dragOrigWoRect;
         private RectangleF _dragOrigImgRect;
+        private float _dragOrigImgRot = 0f;
+        private PointF _dragOrigImgCenter;
         private PointF _dragStartPts;
         private float _dragOrigX, _dragOrigY2, _dragOrigSize;
         private List<PointF> _dragOrigStrokePts;
@@ -8187,6 +9645,7 @@ namespace PdfSplitApp
         private RectangleF _selResizeRect = RectangleF.Empty;
         private readonly RectangleF[] _selWoCorners = new RectangleF[4];
         private readonly RectangleF[] _selImgCorners = new RectangleF[4];
+        private readonly PointF[] _selImgCornerPts = new PointF[4];
 
         // SelectArea (Copy/Cut Rect, Round, Lasso) + Image Drag&Drop state
         private AreaSelectShape _areaShape = AreaSelectShape.Rect;
@@ -8281,9 +9740,15 @@ namespace PdfSplitApp
         private readonly Font _tagFont = new Font("Segoe UI", 7.75f, FontStyle.Bold);
         private readonly Font _emptyTitleFont = new Font("Segoe UI", 14f, FontStyle.Bold);
         private readonly Font _emptySubFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        private readonly SolidBrush _rotHoverBg = new SolidBrush(Color.FromArgb(37, 99, 235));
+        private readonly Pen _rotIconWhitePen = new Pen(Color.White, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        private readonly Pen _rotIconBluePen = new Pen(Color.FromArgb(29, 78, 216), 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        private readonly SolidBrush _skelTextBrush = new SolidBrush(Color.FromArgb(148, 163, 184));
+        private readonly Pen _skelBorderPen = new Pen(Color.FromArgb(226, 232, 240), 1.0f);
 
-        public int ContentWidth { get { return _source == null ? 0 : _imgW + PAD * 2; } }
-        public int ContentHeight { get { return _source == null ? 0 : _imgH + PAD * 2; } }
+        public int ContentWidth { get { return _slots.Count == 0 ? 0 : _contentW; } }
+        public int ContentHeight { get { return _slots.Count == 0 ? 0 : (int)Math.Min(int.MaxValue, _totalContentH); } }
+        public long TotalContentHeight { get { return _totalContentH; } }
 
         public PdfSplitCanvas()
         {
@@ -8300,11 +9765,14 @@ namespace PdfSplitApp
             var miCopy = new ToolStripMenuItem("Copy (Ctrl+C)"); miCopy.Click += (s, e) => { if (OnImageAction != null) OnImageAction("copy"); };
             var miCut = new ToolStripMenuItem("Cut (Ctrl+X)"); miCut.Click += (s, e) => { if (OnImageAction != null) OnImageAction("cut"); };
             var miDup = new ToolStripMenuItem("Duplicate (Ctrl+D)"); miDup.Click += (s, e) => { if (OnImageAction != null) OnImageAction("dup"); };
+            var miRotL = new ToolStripMenuItem("Rotate −90° (CCW)"); miRotL.Click += (s, e) => { if (OnImageAction != null) OnImageAction("rot_ccw90"); };
+            var miRotR = new ToolStripMenuItem("Rotate +90° (CW)"); miRotR.Click += (s, e) => { if (OnImageAction != null) OnImageAction("rot_cw90"); };
+            var miRot0 = new ToolStripMenuItem("Reset Rotation (0°)"); miRot0.Click += (s, e) => { if (OnImageAction != null) OnImageAction("rot_reset"); };
             var miMovePg = new ToolStripMenuItem("Move to Page..."); miMovePg.Click += (s, e) => { if (OnImageAction != null) OnImageAction("move_page"); };
             var miCopyPg = new ToolStripMenuItem("Copy to Page..."); miCopyPg.Click += (s, e) => { if (OnImageAction != null) OnImageAction("copy_page"); };
             var miDel = new ToolStripMenuItem("Delete (Del)") { ForeColor = Color.FromArgb(185, 28, 28) };
             miDel.Click += (s, e) => DeleteSelectedAnnotation();
-            _imgCtxMenu.Items.AddRange(new ToolStripItem[] { miCopy, miCut, miDup, new ToolStripSeparator(), miMovePg, miCopyPg, new ToolStripSeparator(), miDel });
+            _imgCtxMenu.Items.AddRange(new ToolStripItem[] { miCopy, miCut, miDup, new ToolStripSeparator(), miRotL, miRotR, miRot0, new ToolStripSeparator(), miMovePg, miCopyPg, new ToolStripSeparator(), miDel });
 
             _antsTimer = new System.Windows.Forms.Timer { Interval = 95 };
             _antsTimer.Tick += (s, e) =>
@@ -8513,6 +9981,19 @@ namespace PdfSplitApp
             Invalidate();
         }
 
+        public void ApplyRotationToSelectedImage(float deg, bool pushUndoNow)
+        {
+            if (_selImageIdx < 0 || _state.Annotations == null || _selImageIdx >= _state.Annotations.Images.Count) return;
+            PageEditState before = pushUndoNow ? _state.Clone() : null;
+            var im = _state.Annotations.Images[_selImageIdx];
+            float n = ImageAnnotation.NormalizeAngleDeg(deg);
+            if (Math.Abs(n) < 0.05f) n = 0f;
+            if (Math.Abs(im.RotationDeg - n) < 0.01f) return;
+            im.RotationDeg = n;
+            if (pushUndoNow && before != null && OnAnnotationCommit != null) OnAnnotationCommit(before);
+            Invalidate();
+        }
+
         public ImageAnnotation GetSelectedImageClone()
         {
             if (_selImageIdx < 0 || _state.Annotations == null || _selImageIdx >= _state.Annotations.Images.Count) return null;
@@ -8693,18 +10174,10 @@ namespace PdfSplitApp
                     return;
                 }
             }
-            // Forward PDF drags to parent MainForm handler
-            if (Parent != null)
+            // Forward PDF drags directly to parent MainForm Add-or-Open handler (no reflection!)
+            if (imgsFallbackNeeded(files) && OnExternalPdfDropped != null)
             {
-                var frm = FindForm();
-                if (frm != null && imgsFallbackNeeded(files))
-                {
-                    frm.BeginInvoke((Action)(() =>
-                    {
-                        var mi = frm.GetType().GetMethod("OpenFilesAsNewDocument", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                        if (mi != null) mi.Invoke(frm, new object[] { files });
-                    }));
-                }
+                OnExternalPdfDropped(files);
             }
         }
 
@@ -9200,12 +10673,14 @@ namespace PdfSplitApp
 
         private int HitTestImageAnnotation(Point pt, Rectangle pr)
         {
-            if (_state.Annotations == null || _state.Annotations.Images == null || _state.Annotations.Images.Count == 0) return -1;
+            if (_state.Annotations == null || _state.Annotations.Images == null || _state.Annotations.Images.Count == 0 || pr.IsEmpty) return -1;
+            PointF pdfPt = ScreenToPdfPt(pt, pr);
+            float avgScale = (float)(pr.Width / Math.Max(1.0, _pdfW));
+            float padPts = avgScale > 0.05f ? (2.5f / avgScale) : 2f;
             for (int i = _state.Annotations.Images.Count - 1; i >= 0; i--)
             {
-                var sr = PdfRectToScreenRect(_state.Annotations.Images[i].GetBoundsPts(), pr);
-                sr.Inflate(2, 2);
-                if (sr.Contains(pt.X, pt.Y)) return i;
+                if (_state.Annotations.Images[i].HitTestExpanded(pdfPt.X, pdfPt.Y, padPts))
+                    return i;
             }
             return -1;
         }
@@ -9214,8 +10689,20 @@ namespace PdfSplitApp
         {
             if (_selImageIdx < 0) return -1;
             for (int i = 0; i < 4; i++)
-                if (!_selImgCorners[i].IsEmpty && _selImgCorners[i].Contains(pt.X, pt.Y)) return i;
+            {
+                float dx = pt.X - _selImgCornerPts[i].X;
+                float dy = pt.Y - _selImgCornerPts[i].Y;
+                if (dx * dx + dy * dy <= 100f) return i;
+            }
             return -1;
+        }
+
+        private bool HitTestImageRotateHandle(Point pt)
+        {
+            if (_selImageIdx < 0 || _rotHandleCenterPt.IsEmpty) return false;
+            float dx = pt.X - _rotHandleCenterPt.X;
+            float dy = pt.Y - _rotHandleCenterPt.Y;
+            return (dx * dx + dy * dy) <= 169f; // 13px generous ergonomic grab radius
         }
 
         private int HitTestWhiteoutAnnotation(Point pt, Rectangle pr)
@@ -9246,12 +10733,15 @@ namespace PdfSplitApp
             if (_state.Annotations == null) return false;
             float hitRad = Math.Max(6f, _eraserRadiusPts * 0.7f);
             bool hitAny = false;
+            bool clearedImg = false;
+            bool clearedWo = false;
+            bool clearedOther = false;
             for (int i = _state.Annotations.Strokes.Count - 1; i >= 0; i--)
             {
                 if (_state.Annotations.Strokes[i].HitTest(pdfPt.X, pdfPt.Y, hitRad))
                 {
                     _state.Annotations.Strokes.RemoveAt(i);
-                    if (_selStrokeIdx == i) _selStrokeIdx = -1;
+                    if (_selStrokeIdx == i) { _selStrokeIdx = -1; clearedOther = true; }
                     else if (_selStrokeIdx > i) _selStrokeIdx--;
                     hitAny = true;
                 }
@@ -9263,7 +10753,7 @@ namespace PdfSplitApp
                 if (br.Contains(pdfPt))
                 {
                     _state.Annotations.Symbols.RemoveAt(i);
-                    if (_selSymIdx == i) _selSymIdx = -1;
+                    if (_selSymIdx == i) { _selSymIdx = -1; clearedOther = true; }
                     else if (_selSymIdx > i) _selSymIdx--;
                     hitAny = true;
                 }
@@ -9272,13 +10762,11 @@ namespace PdfSplitApp
             {
                 for (int i = _state.Annotations.Images.Count - 1; i >= 0; i--)
                 {
-                    var ir = _state.Annotations.Images[i].GetBoundsPts();
-                    ir.Inflate(hitRad * 0.2f, hitRad * 0.2f);
-                    if (ir.Contains(pdfPt))
+                    if (_state.Annotations.Images[i].HitTestExpanded(pdfPt.X, pdfPt.Y, hitRad * 0.2f))
                     {
-                        _state.Annotations.Images[i].InvalidateCache();
+                        _state.Annotations.Images[i].Dispose();
                         _state.Annotations.Images.RemoveAt(i);
-                        if (_selImageIdx == i) _selImageIdx = -1;
+                        if (_selImageIdx == i) { _selImageIdx = -1; clearedImg = true; }
                         else if (_selImageIdx > i) _selImageIdx--;
                         hitAny = true;
                         break;
@@ -9294,7 +10782,7 @@ namespace PdfSplitApp
                     if (wr.Contains(pdfPt))
                     {
                         _state.Annotations.Whiteouts.RemoveAt(i);
-                        if (_selWhiteoutIdx == i) _selWhiteoutIdx = -1;
+                        if (_selWhiteoutIdx == i) { _selWhiteoutIdx = -1; clearedWo = true; }
                         else if (_selWhiteoutIdx > i) _selWhiteoutIdx--;
                         hitAny = true;
                         break;
@@ -9310,47 +10798,222 @@ namespace PdfSplitApp
                     if (tr.Contains(pdfPt))
                     {
                         _state.Annotations.Texts.RemoveAt(i);
-                        if (_selTextIdx == i) _selTextIdx = -1;
+                        if (_selTextIdx == i) { _selTextIdx = -1; clearedOther = true; }
                         else if (_selTextIdx > i) _selTextIdx--;
                         hitAny = true;
                         break;
                     }
                 }
             }
+            if (clearedImg && OnImageSelected != null) OnImageSelected(null);
+            if (clearedWo && OnWhiteoutSelected != null) OnWhiteoutSelected(null);
+            if (clearedOther && OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
             return hitAny;
+        }
+
+        public void SetDocumentLayout(List<PageLayoutSlot> slots, int contentW, long totalContentH, int activeEditPage)
+        {
+            CommitActiveTextEdit();
+            _slots = slots ?? new List<PageLayoutSlot>();
+            _contentW = contentW;
+            _totalContentH = totalContentH;
+            _hoverBtnPage = -1;
+            _hoverBtnSlice = -1;
+            _hoverBtnKind = SliceBtnKind.None;
+            _hoverPageIndex = -1;
+            _hoverIndex = -1;
+            _dragIndex = -1;
+            _rotHandleCenterPt = PointF.Empty;
+            _hoverRotHandle = false;
+            _rotatingImage = false;
+            _draggingImage = false;
+            _resizingImgCorner = -1;
+            if (_slots.Count == 0)
+            {
+                _pageIndex = -1;
+                _source = null;
+                _pdfW = 0; _pdfH = 0; _imgW = 0; _imgH = 0;
+                _state = new PageEditState();
+                ClearSelection();
+                ClearPersistedAreaSelection();
+                Cursor = Cursors.Default;
+                Invalidate();
+                return;
+            }
+            int idx = Math.Max(0, Math.Min(_slots.Count - 1, activeEditPage));
+            SyncEditSlotFields(idx, true);
+            Invalidate();
+        }
+
+        public void UpdateDocumentLayoutMetrics(int contentW, long totalContentH)
+        {
+            _contentW = contentW;
+            _totalContentH = totalContentH;
+            if (_pageIndex >= 0 && _pageIndex < _slots.Count)
+            {
+                var sl = _slots[_pageIndex];
+                _source = sl.Source;
+                _imgW = sl.WidthPx;
+                _imgH = sl.HeightPx;
+            }
+            Invalidate();
+        }
+
+        private void SyncEditSlotFields(int pageIdx, bool clearSel)
+        {
+            if (pageIdx < 0 || pageIdx >= _slots.Count) return;
+            var sl = _slots[pageIdx];
+            _pageIndex = pageIdx;
+            _source = sl.Source;
+            _pdfW = sl.PdfW;
+            _pdfH = sl.PdfH;
+            _imgW = sl.WidthPx;
+            _imgH = sl.HeightPx;
+            _state = StateProvider != null ? (StateProvider(pageIdx) ?? new PageEditState()) : new PageEditState();
+            _state.EnsureSync();
+            if (clearSel)
+            {
+                _selTextIdx = -1;
+                _selSymIdx = -1;
+                _selStrokeIdx = -1;
+                _selWhiteoutIdx = -1;
+                _selImageIdx = -1;
+                _selCutIdx = -1;
+                _selCutDelRect = RectangleF.Empty;
+                _rotHandleCenterPt = PointF.Empty;
+                for (int ci = 0; ci < 4; ci++) { _selWoCorners[ci] = RectangleF.Empty; _selImgCorners[ci] = RectangleF.Empty; _selImgCornerPts[ci] = PointF.Empty; }
+                _hoverRotHandle = false;
+                _selectingArea = false;
+                _lassoPts.Clear();
+                ClearPersistedAreaSelection();
+                _activeStroke = null;
+                _activeWhiteout = null;
+                _drawingWhiteout = false;
+                _lastAutoBgPt = new Point(-9999, -9999);
+            }
+        }
+
+        public void SwitchEditPage(int pageIdx)
+        {
+            if (pageIdx < 0 || pageIdx >= _slots.Count) return;
+            if (_pageIndex == pageIdx)
+            {
+                var sl = _slots[pageIdx];
+                _source = sl.Source;
+                _imgW = sl.WidthPx;
+                _imgH = sl.HeightPx;
+                if (StateProvider != null)
+                {
+                    _state = StateProvider(pageIdx) ?? new PageEditState();
+                    _state.EnsureSync();
+                }
+                return;
+            }
+            CommitActiveTextEdit();
+            SyncEditSlotFields(pageIdx, true);
+            if (OnSelectedAnnotationChanged != null) OnSelectedAnnotationChanged(null, null);
+            Invalidate();
+        }
+
+        public void RefreshEditState(PageEditState state)
+        {
+            UpdateState(state);
+        }
+
+        public PageLayoutSlot GetSlot(int pageIdx)
+        {
+            if (pageIdx < 0 || pageIdx >= _slots.Count) return null;
+            return _slots[pageIdx];
+        }
+
+        private void FindVisibleSlotRange(out int first, out int last)
+        {
+            first = -1; last = -1;
+            int n = _slots.Count;
+            if (n == 0) return;
+            long viewTop = ScrollYLong - 12;
+            long viewBot = ScrollYLong + Math.Max(1, ClientSize.Height) + 12;
+            int lo = 0, hi = n - 1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (_slots[mid].BottomPx < viewTop) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            first = lo;
+            if (first >= n) { first = -1; last = -1; return; }
+            last = first;
+            while (last + 1 < n && _slots[last + 1].TopPx <= viewBot) last++;
+            if (_slots[first].TopPx > viewBot) { first = -1; last = -1; }
+        }
+
+        public int GetPageIndexAtScreenPt(Point pt)
+        {
+            int first, last;
+            FindVisibleSlotRange(out first, out last);
+            if (first < 0) return _pageIndex;
+            int best = -1;
+            int bestDist = int.MaxValue;
+            for (int i = first; i <= last; i++)
+            {
+                var sl = _slots[i];
+                var pr = GetPageRectForSlot(sl);
+                if (pt.Y >= pr.Top - 7 && pt.Y <= pr.Bottom + 7)
+                    return sl.PageIndex;
+                int dist = pt.Y < pr.Top ? (pr.Top - pt.Y) : (pt.Y - pr.Bottom);
+                if (dist < bestDist) { bestDist = dist; best = sl.PageIndex; }
+            }
+            return best >= 0 ? best : _pageIndex;
+        }
+
+        private Rectangle GetPageRectForSlot(PageLayoutSlot sl)
+        {
+            if (sl == null) return Rectangle.Empty;
+            int vw = Math.Max(1, ClientSize.Width);
+            int maxSX = Math.Max(0, _contentW - vw);
+            if (ScrollX < 0) ScrollX = 0; else if (ScrollX > maxSX) ScrollX = maxSX;
+            int x = sl.WidthPx + 48 < vw
+                ? (vw - sl.WidthPx) / 2
+                : Math.Max(0, (_contentW - sl.WidthPx) / 2) - ScrollX;
+            int y;
+            if (_totalContentH < ClientSize.Height)
+            {
+                long topOff = (ClientSize.Height - _totalContentH) / 2;
+                y = (int)(topOff + sl.TopPx);
+            }
+            else
+            {
+                y = (int)(sl.TopPx - ScrollYLong);
+            }
+            return new Rectangle(x, y, sl.WidthPx, sl.HeightPx);
+        }
+
+        private PageEditState GetStateForPage(int pageIdx)
+        {
+            if (pageIdx == _pageIndex && _state != null) { _state.EnsureSync(); return _state; }
+            var st = StateProvider != null ? (StateProvider(pageIdx) ?? new PageEditState()) : new PageEditState();
+            st.EnsureSync();
+            return st;
         }
 
         public void SetPageState(PageRenderSource src, int pageIndex, double pdfW, double pdfH, int imgW, int imgH, PageEditState state)
         {
-            CommitActiveTextEdit();
-            _source = src;
-            _pageIndex = pageIndex;
-            _pdfW = pdfW;
-            _pdfH = pdfH;
-            _imgW = imgW;
-            _imgH = imgH;
-            _state = state ?? new PageEditState();
-            _state.EnsureSync();
-            _hoverIndex = -1;
-            _dragIndex = -1;
-            _hoverBtnSlice = -1;
-            _hoverBtnKind = SliceBtnKind.None;
-            _selTextIdx = -1;
-            _selSymIdx = -1;
-            _selStrokeIdx = -1;
-            _selWhiteoutIdx = -1;
-            _selImageIdx = -1;
-            _selCutIdx = -1;
-            _selCutDelRect = RectangleF.Empty;
-            _selectingArea = false;
-            _lassoPts.Clear();
-            ClearPersistedAreaSelection();
-            _activeStroke = null;
-            _activeWhiteout = null;
-            _drawingWhiteout = false;
-            _lastAutoBgPt = new Point(-9999, -9999);
-            Cursor = Cursors.Default;
-            Invalidate();
+            var single = new List<PageLayoutSlot>();
+            if (src != null)
+            {
+                single.Add(new PageLayoutSlot
+                {
+                    PageIndex = pageIndex,
+                    PdfW = pdfW,
+                    PdfH = pdfH,
+                    WidthPx = imgW,
+                    HeightPx = imgH,
+                    TopPx = 16,
+                    Source = src
+                });
+            }
+            SetDocumentLayout(single, imgW + PAD * 2, imgH + 36, 0);
+            if (state != null) { _state = state; _state.EnsureSync(); }
         }
 
         public void UpdateGeometry(int imgW, int imgH)
@@ -9479,21 +11142,22 @@ namespace PdfSplitApp
             }
         }
 
-        private void DrawA4SplitHints(Graphics g, Rectangle pr, List<double> bounds, int visLeft, int visTop, int visRight, int visBottom)
+        private void DrawA4SplitHints(Graphics g, PageLayoutSlot sl, PageEditState st, Rectangle pr, List<double> bounds, int visLeft, int visTop, int visRight, int visBottom)
         {
-            if ((!_showA4PortraitHints && !_showA4LandscapeHints) || _pdfW <= 0 || _pdfH <= 0) return;
+            if ((!_showA4PortraitHints && !_showA4LandscapeHints) || sl.PdfW <= 0 || sl.PdfH <= 0) return;
             if (visRight <= visLeft || visBottom <= visTop) return;
 
-            double sx = pr.Width / Math.Max(1.0, _pdfW);
+            double sx = pr.Width / Math.Max(1.0, sl.PdfW);
+            double sy = pr.Height / Math.Max(1.0, sl.PdfH);
             int sliceCount = bounds.Count - 1;
             int totalPortrait = 0;
             int totalLandscape = 0;
 
             for (int s = 0; s < sliceCount; s++)
             {
-                if (s < _state.SliceDeleted.Count && _state.SliceDeleted[s]) continue;
-                CropInsets cr = (s < _state.SliceCrops.Count) ? _state.SliceCrops[s] : new CropInsets();
-                double effW = GetEffectiveSliceWidthPts(_pdfW, cr);
+                if (s < st.SliceDeleted.Count && st.SliceDeleted[s]) continue;
+                CropInsets cr = (s < st.SliceCrops.Count) ? st.SliceCrops[s] : new CropInsets();
+                double effW = GetEffectiveSliceWidthPts(sl.PdfW, cr);
                 double startY = bounds[s] + cr.Top;
                 double endY = bounds[s + 1] - cr.Bottom;
                 double sliceH = endY - startY;
@@ -9506,7 +11170,7 @@ namespace PdfSplitApp
                 float drawR = Math.Min(visRight, x1);
                 if (drawR <= drawL) continue;
 
-                float sBot = PdfYToScreenY(bounds[s + 1], pr);
+                float sBot = (float)(pr.Top + bounds[s + 1] * sy);
                 bool hasBottomPill = (s < sliceCount - 1);
                 bool isRelativeOrigin = (s > 0 || cr.Top > 0.5);
                 string relPrefix = isRelativeOrigin ? "+" : "";
@@ -9523,7 +11187,7 @@ namespace PdfSplitApp
                             if (hy >= endY - 1.0) break;
                             totalPortrait++;
 
-                            float ly = PdfYToScreenY(hy, pr);
+                            float ly = (float)(pr.Top + hy * sy);
                             if (ly < -28f || ly > ClientSize.Height + 28f) continue;
 
                             g.DrawLine(_hintBackingPen, drawL, ly, drawR, ly);
@@ -9552,7 +11216,7 @@ namespace PdfSplitApp
                             if (hy >= endY - 1.0) break;
                             totalLandscape++;
 
-                            float ly = PdfYToScreenY(hy, pr);
+                            float ly = (float)(pr.Top + hy * sy);
                             if (ly < -28f || ly > ClientSize.Height + 28f) continue;
 
                             if (!_showA4PortraitHints || !IsNearPortraitHint(hy, startY, endY, effW * A4_PORTRAIT_RATIO))
@@ -9627,13 +11291,13 @@ namespace PdfSplitApp
             g.DrawString(text, _tagFont, fg, x + 5f, y + 1.5f);
         }
 
-        private RectangleF GetSliceCropScreenRect(int s, Rectangle pr, List<double> bounds)
+        private RectangleF GetSliceCropScreenRect(int s, PageEditState st, double pdfW, double pdfH, Rectangle pr, List<double> bounds)
         {
             double sy0 = bounds[s];
             double sy1 = bounds[s + 1];
-            CropInsets cr = (s < _state.SliceCrops.Count) ? _state.SliceCrops[s] : new CropInsets();
-            float sx = pr.Width / (float)Math.Max(1.0, _pdfW);
-            float sy = pr.Height / (float)Math.Max(1.0, _pdfH);
+            CropInsets cr = (s < st.SliceCrops.Count) ? st.SliceCrops[s] : new CropInsets();
+            float sx = pr.Width / (float)Math.Max(1.0, pdfW);
+            float sy = pr.Height / (float)Math.Max(1.0, pdfH);
             float x0 = pr.Left + (float)cr.Left * sx;
             float x1 = pr.Right - (float)cr.Right * sx;
             float y0 = pr.Top + (float)(sy0 + cr.Top) * sy;
@@ -9643,21 +11307,23 @@ namespace PdfSplitApp
             return new RectangleF(x0, y0, x1 - x0, y1 - y0);
         }
 
-        private void HitTestCropHandle(Point pt, Rectangle pr, List<double> bounds, out int hitSlice, out CropHandle hitHandle)
+        private void HitTestCropHandle(Point pt, Rectangle pr, PageEditState st, double pdfW, double pdfH, List<double> bounds, out int hitSlice, out CropHandle hitHandle)
         {
             hitSlice = -1;
             hitHandle = CropHandle.None;
             if (!_cropMode) return;
             const float TOL = 10f;
+            if (pdfW <= 0) pdfW = _pdfW > 0 ? _pdfW : 1.0;
+            if (pdfH <= 0) pdfH = bounds.Count >= 2 ? bounds[bounds.Count - 1] : (_pdfH > 0 ? _pdfH : 1.0);
 
             for (int s = 0; s < bounds.Count - 1; s++)
             {
-                if (s < _state.SliceDeleted.Count && _state.SliceDeleted[s]) continue;
-                float sTop = PdfYToScreenY(bounds[s], pr);
-                float sBot = PdfYToScreenY(bounds[s + 1], pr);
+                if (s < st.SliceDeleted.Count && st.SliceDeleted[s]) continue;
+                float sTop = (float)(pr.Top + bounds[s] * (pr.Height / Math.Max(1.0, pdfH)));
+                float sBot = (float)(pr.Top + bounds[s + 1] * (pr.Height / Math.Max(1.0, pdfH)));
                 if (sBot < -20 || sTop > ClientSize.Height + 20) continue;
 
-                RectangleF cr = GetSliceCropScreenRect(s, pr, bounds);
+                RectangleF cr = GetSliceCropScreenRect(s, st, pdfW, pdfH, pr, bounds);
                 bool nearL = Math.Abs(pt.X - cr.Left) <= TOL;
                 bool nearR = Math.Abs(pt.X - cr.Right) <= TOL;
                 bool nearT = Math.Abs(pt.Y - cr.Top) <= TOL;
@@ -9694,14 +11360,8 @@ namespace PdfSplitApp
 
         private Rectangle GetPageRect()
         {
-            if (_source == null || _imgW <= 0 || _imgH <= 0) return Rectangle.Empty;
-            int maxSX = Math.Max(0, _imgW + PAD * 2 - Math.Max(1, ClientSize.Width));
-            int maxSY = Math.Max(0, _imgH + PAD * 2 - Math.Max(1, ClientSize.Height));
-            if (ScrollX < 0) ScrollX = 0; else if (ScrollX > maxSX) ScrollX = maxSX;
-            if (ScrollY < 0) ScrollY = 0; else if (ScrollY > maxSY) ScrollY = maxSY;
-            int x = _imgW + PAD * 2 < ClientSize.Width ? (ClientSize.Width - _imgW) / 2 : PAD - ScrollX;
-            int y = _imgH + PAD * 2 < ClientSize.Height ? (ClientSize.Height - _imgH) / 2 : PAD - ScrollY;
-            return new Rectangle(x, y, _imgW, _imgH);
+            if (_pageIndex < 0 || _pageIndex >= _slots.Count) return Rectangle.Empty;
+            return GetPageRectForSlot(_slots[_pageIndex]);
         }
 
         private double ScreenYToPdfY(int screenY, Rectangle pageRect)
@@ -9745,11 +11405,33 @@ namespace PdfSplitApp
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (_source == null) return;
+            if (_slots.Count == 0) return;
             var pr = GetPageRect();
 
+            // Active Image free-angle smooth rotation (1:1 silky tracking; Ctrl = 0.25x ultra-fine; Shift = 15° snap!)
+            if (_rotatingImage && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count)
+            {
+                var im = _state.Annotations.Images[_selImageIdx];
+                double curPointerDeg = Math.Atan2(e.Y - _rotCenterScreen.Y, e.X - _rotCenterScreen.X) * (180.0 / Math.PI);
+                float delta = ImageAnnotation.NormalizeAngleDeg((float)curPointerDeg - _rotLastPointerDeg);
+                _rotLastPointerDeg = (float)curPointerDeg;
+                if ((ModifierKeys & Keys.Control) == Keys.Control) delta *= 0.25f;
+                _rotAccumDeg = ImageAnnotation.NormalizeAngleDeg(_rotAccumDeg + delta);
+                float target = ((ModifierKeys & Keys.Shift) == Keys.Shift)
+                    ? (float)(Math.Round(_rotAccumDeg / 15.0) * 15.0)
+                    : (float)Math.Round(_rotAccumDeg, 1);
+                im.RotationDeg = ImageAnnotation.NormalizeAngleDeg(target);
+                if (Math.Abs(im.RotationDeg) < 0.05f) im.RotationDeg = 0f;
+                _hoverMouseX = e.X;
+                _hoverMouseY = e.Y;
+                Cursor = Cursors.Hand;
+                if (OnImageRotationChanged != null) OnImageRotationChanged(im.RotationDeg);
+                Invalidate();
+                return;
+            }
+
             // Active outer-border crop dragging (144 FPS smooth!)
-            if (_cropDragHandle != CropHandle.None && _cropDragSlice >= 0 && _cropDragSlice < _state.SliceCrops.Count)
+            if (_cropDragHandle != CropHandle.None && _cropDragSlice >= 0 && _cropDragSlice < _state.SliceCrops.Count && !pr.IsEmpty)
             {
                 var bounds = BuildSortedBounds();
                 double sliceH = bounds[_cropDragSlice + 1] - bounds[_cropDragSlice];
@@ -9844,48 +11526,85 @@ namespace PdfSplitApp
                 return;
             }
 
-            // Active Image 4-corner resize (aspect-ratio locked by default; Shift = free stretch!)
-            if (_resizingImgCorner >= 0 && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count)
+            // Active Image 4-corner resize (aspect-ratio locked by default; Shift = free stretch; opposite corner pinned even when rotated!)
+            if (_resizingImgCorner >= 0 && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count && !pr.IsEmpty)
             {
                 PointF cur = ScreenToPdfPt(e.Location, pr);
                 cur.X = Math.Max(0f, Math.Min((float)_pdfW, cur.X));
                 cur.Y = Math.Max(0f, Math.Min((float)_pdfH, cur.Y));
                 var im = _state.Annotations.Images[_selImageIdx];
-                float l = _dragOrigImgRect.Left, t = _dragOrigImgRect.Top, r = _dragOrigImgRect.Right, b = _dragOrigImgRect.Bottom;
                 float origW = Math.Max(1f, _dragOrigImgRect.Width);
                 float origH = Math.Max(1f, _dragOrigImgRect.Height);
                 float aspect = origW / origH;
                 bool freeStretch = (ModifierKeys & Keys.Shift) == Keys.Shift;
 
-                if (_resizingImgCorner == 0) { l = Math.Min(r - 8f, cur.X); t = Math.Min(b - 8f, cur.Y); }
-                else if (_resizingImgCorner == 1) { r = Math.Max(l + 8f, cur.X); t = Math.Min(b - 8f, cur.Y); }
-                else if (_resizingImgCorner == 2) { r = Math.Max(l + 8f, cur.X); b = Math.Max(t + 8f, cur.Y); }
-                else if (_resizingImgCorner == 3) { l = Math.Min(r - 8f, cur.X); b = Math.Max(t + 8f, cur.Y); }
-
-                float nw = Math.Max(8f, r - l);
-                float nh = Math.Max(8f, b - t);
-                if (!freeStretch)
+                if (Math.Abs(_dragOrigImgRot) < 0.01f)
                 {
-                    if (nw / nh > aspect) nh = Math.Max(8f, nw / aspect);
-                    else nw = Math.Max(8f, nh * aspect);
-                    // Clamp to page bounds while preserving exact aspect ratio!
-                    float maxW = (_resizingImgCorner == 0 || _resizingImgCorner == 3) ? r : Math.Max(8f, (float)_pdfW - l);
-                    float maxH = (_resizingImgCorner == 0 || _resizingImgCorner == 1) ? b : Math.Max(8f, (float)_pdfH - t);
-                    if (nw > maxW) { nw = maxW; nh = Math.Max(8f, nw / aspect); }
-                    if (nh > maxH) { nh = maxH; nw = Math.Max(8f, nh * aspect); }
-                    if (_resizingImgCorner == 0) { l = r - nw; t = b - nh; }
-                    else if (_resizingImgCorner == 1) { r = l + nw; t = b - nh; }
-                    else if (_resizingImgCorner == 2) { r = l + nw; b = t + nh; }
-                    else if (_resizingImgCorner == 3) { l = r - nw; b = t + nh; }
+                    float l = _dragOrigImgRect.Left, t = _dragOrigImgRect.Top, r = _dragOrigImgRect.Right, b = _dragOrigImgRect.Bottom;
+                    if (_resizingImgCorner == 0) { l = Math.Min(r - 8f, cur.X); t = Math.Min(b - 8f, cur.Y); }
+                    else if (_resizingImgCorner == 1) { r = Math.Max(l + 8f, cur.X); t = Math.Min(b - 8f, cur.Y); }
+                    else if (_resizingImgCorner == 2) { r = Math.Max(l + 8f, cur.X); b = Math.Max(t + 8f, cur.Y); }
+                    else if (_resizingImgCorner == 3) { l = Math.Min(r - 8f, cur.X); b = Math.Max(t + 8f, cur.Y); }
+
+                    float nw = Math.Max(8f, r - l);
+                    float nh = Math.Max(8f, b - t);
+                    if (!freeStretch)
+                    {
+                        if (nw / nh > aspect) nh = Math.Max(8f, nw / aspect);
+                        else nw = Math.Max(8f, nh * aspect);
+                        float maxW = (_resizingImgCorner == 0 || _resizingImgCorner == 3) ? r : Math.Max(8f, (float)_pdfW - l);
+                        float maxH = (_resizingImgCorner == 0 || _resizingImgCorner == 1) ? b : Math.Max(8f, (float)_pdfH - t);
+                        if (nw > maxW) { nw = maxW; nh = Math.Max(8f, nw / aspect); }
+                        if (nh > maxH) { nh = maxH; nw = Math.Max(8f, nh * aspect); }
+                        if (_resizingImgCorner == 0) { l = r - nw; t = b - nh; }
+                        else if (_resizingImgCorner == 1) { r = l + nw; t = b - nh; }
+                        else if (_resizingImgCorner == 2) { r = l + nw; b = t + nh; }
+                        else if (_resizingImgCorner == 3) { l = r - nw; b = t + nh; }
+                    }
+                    im.XPts = l; im.YPts = t; im.WidthPts = nw; im.HeightPts = nh;
                 }
-                im.XPts = l; im.YPts = t; im.WidthPts = nw; im.HeightPts = nh;
+                else
+                {
+                    // Rotate mouse point into original image local axes so opposite corner stays 100% pinned!
+                    float lcx, lcy;
+                    ImageAnnotation.RotatePoint(cur.X, cur.Y, _dragOrigImgCenter.X, _dragOrigImgCenter.Y, -_dragOrigImgRot, out lcx, out lcy);
+                    float lx = lcx - _dragOrigImgCenter.X;
+                    float ly = lcy - _dragOrigImgCenter.Y;
+                    float hw = origW * 0.5f, hh = origH * 0.5f;
+                    // Opposite anchor corner in local coordinates
+                    float oppX = (_resizingImgCorner == 0 || _resizingImgCorner == 3) ? hw : -hw;
+                    float oppY = (_resizingImgCorner == 0 || _resizingImgCorner == 1) ? hh : -hh;
+                    float signX = (_resizingImgCorner == 0 || _resizingImgCorner == 3) ? -1f : 1f;
+                    float signY = (_resizingImgCorner == 0 || _resizingImgCorner == 1) ? -1f : 1f;
+                    float nw = Math.Max(8f, (lx - oppX) * signX);
+                    float nh = Math.Max(8f, (ly - oppY) * signY);
+                    if (!freeStretch)
+                    {
+                        if (nw / nh > aspect) nh = Math.Max(8f, nw / aspect);
+                        else nw = Math.Max(8f, nh * aspect);
+                    }
+                    float maxDim = Math.Max(200f, (float)Math.Max(_pdfW, _pdfH) * 1.5f);
+                    if (nw > maxDim) { nw = maxDim; if (!freeStretch) nh = Math.Max(8f, nw / aspect); }
+                    if (nh > maxDim) { nh = maxDim; if (!freeStretch) nw = Math.Max(8f, nh * aspect); }
+                    float movedX = oppX + signX * nw;
+                    float movedY = oppY + signY * nh;
+                    float midLocalX = (oppX + movedX) * 0.5f;
+                    float midLocalY = (oppY + movedY) * 0.5f;
+                    float newCenterX, newCenterY;
+                    ImageAnnotation.RotatePoint(_dragOrigImgCenter.X + midLocalX, _dragOrigImgCenter.Y + midLocalY,
+                        _dragOrigImgCenter.X, _dragOrigImgCenter.Y, _dragOrigImgRot, out newCenterX, out newCenterY);
+                    im.WidthPts = nw;
+                    im.HeightPts = nh;
+                    im.XPts = newCenterX - nw * 0.5f;
+                    im.YPts = newCenterY - nh * 0.5f;
+                }
                 Cursor = (_resizingImgCorner == 0 || _resizingImgCorner == 2) ? Cursors.SizeNWSE : Cursors.SizeNESW;
                 Invalidate();
                 return;
             }
 
             // Ultra-smooth 144 FPS pixel-exact Image drag (zero snap, zero lag!)
-            if (_draggingImage && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count)
+            if (_draggingImage && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count && !pr.IsEmpty)
             {
                 PointF cur = ScreenToPdfPt(e.Location, pr);
                 float dx = cur.X - _dragStartPts.X;
@@ -9895,8 +11614,20 @@ namespace PdfSplitApp
                     if (Math.Abs(dx) >= Math.Abs(dy)) dy = 0; else dx = 0;
                 }
                 var im = _state.Annotations.Images[_selImageIdx];
-                im.XPts = Math.Max(0f, Math.Min(Math.Max(0f, (float)_pdfW - im.WidthPts), _dragOrigX + dx));
-                im.YPts = Math.Max(0f, Math.Min(Math.Max(0f, (float)_pdfH - im.HeightPts), _dragOrigY2 + dy));
+                if (Math.Abs(im.RotationDeg) < 0.01f)
+                {
+                    im.XPts = Math.Max(0f, Math.Min(Math.Max(0f, (float)_pdfW - im.WidthPts), _dragOrigX + dx));
+                    im.YPts = Math.Max(0f, Math.Min(Math.Max(0f, (float)_pdfH - im.HeightPts), _dragOrigY2 + dy));
+                }
+                else
+                {
+                    float minCx = 12f, maxCx = Math.Max(12f, (float)_pdfW - 12f);
+                    float minCy = 12f, maxCy = Math.Max(12f, (float)_pdfH - 12f);
+                    float newCx = Math.Max(minCx, Math.Min(maxCx, (_dragOrigX + im.WidthPts * 0.5f) + dx));
+                    float newCy = Math.Max(minCy, Math.Min(maxCy, (_dragOrigY2 + im.HeightPts * 0.5f) + dy));
+                    im.XPts = newCx - im.WidthPts * 0.5f;
+                    im.YPts = newCy - im.HeightPts * 0.5f;
+                }
                 Cursor = Cursors.SizeAll;
                 Invalidate();
                 return;
@@ -10045,9 +11776,11 @@ namespace PdfSplitApp
             var btn = HitTestSliceButton(e.Location);
             if (btn.Kind != SliceBtnKind.None)
             {
-                bool bChanged = btn.SliceIndex != _hoverBtnSlice || btn.Kind != _hoverBtnKind || _hoverIndex != -1;
+                bool bChanged = btn.PageIndex != _hoverBtnPage || btn.SliceIndex != _hoverBtnSlice || btn.Kind != _hoverBtnKind || _hoverIndex != -1 || _hoverRotHandle;
+                _hoverBtnPage = btn.PageIndex;
                 _hoverBtnSlice = btn.SliceIndex;
                 _hoverBtnKind = btn.Kind;
+                _hoverRotHandle = false;
                 _hoverIndex = -1;
                 _cropHoverHandle = CropHandle.None;
                 _hoverOnPage = false;
@@ -10058,14 +11791,36 @@ namespace PdfSplitApp
                 return;
             }
 
-            if (_cropMode)
+            bool prevHoverRot = _hoverRotHandle;
+            _hoverRotHandle = HitTestImageRotateHandle(e.Location);
+            if (_hoverRotHandle)
             {
-                var bounds = BuildSortedBounds();
+                _hoverBtnPage = -1;
+                _hoverBtnSlice = -1;
+                _hoverBtnKind = SliceBtnKind.None;
+                _hoverMouseX = e.X;
+                _hoverMouseY = e.Y;
+                Cursor = Cursors.Hand;
+                if (!prevHoverRot) Invalidate();
+                return;
+            }
+
+            int hoverPg = GetPageIndexAtScreenPt(e.Location);
+            bool switchedHoverPg = (hoverPg != _hoverPageIndex);
+            _hoverPageIndex = hoverPg;
+            var hoverSlot = GetSlot(hoverPg);
+            Rectangle hoverPr = hoverSlot != null ? GetPageRectForSlot(hoverSlot) : pr;
+
+            if (_cropMode && hoverSlot != null)
+            {
+                var hSt = GetStateForPage(hoverPg);
+                var bounds = BuildSortedBoundsFor(hSt, hoverSlot.PdfH);
                 int cs; CropHandle ch;
-                HitTestCropHandle(e.Location, pr, bounds, out cs, out ch);
-                bool cChanged = (cs != _cropHoverSlice || ch != _cropHoverHandle || _hoverBtnKind != SliceBtnKind.None);
+                HitTestCropHandle(e.Location, hoverPr, hSt, hoverSlot.PdfW, hoverSlot.PdfH, bounds, out cs, out ch);
+                bool cChanged = (cs != _cropHoverSlice || ch != _cropHoverHandle || _hoverBtnKind != SliceBtnKind.None || prevHoverRot || switchedHoverPg);
                 _cropHoverSlice = cs;
                 _cropHoverHandle = ch;
+                _hoverBtnPage = -1;
                 _hoverBtnSlice = -1;
                 _hoverBtnKind = SliceBtnKind.None;
                 _hoverIndex = -1;
@@ -10079,12 +11834,13 @@ namespace PdfSplitApp
 
             int prevBtnSlice = _hoverBtnSlice;
             SliceBtnKind prevBtnKind = _hoverBtnKind;
+            _hoverBtnPage = -1;
             _hoverBtnSlice = -1;
             _hoverBtnKind = SliceBtnKind.None;
 
-            int hit = HitTestLine(e.Location, pr);
-            bool onPage = e.X >= pr.Left && e.X <= pr.Right && e.Y >= pr.Top + 2 && e.Y <= pr.Bottom - 2;
-            bool changed = (prevBtnSlice != -1 || prevBtnKind != SliceBtnKind.None) ||
+            int hit = (!pr.IsEmpty && hoverPg == _pageIndex) ? HitTestLine(e.Location, pr) : -1;
+            bool onPage = hoverSlot != null && e.X >= hoverPr.Left && e.X <= hoverPr.Right && e.Y >= hoverPr.Top + 2 && e.Y <= hoverPr.Bottom - 2;
+            bool changed = prevHoverRot || switchedHoverPg || (prevBtnSlice != -1 || prevBtnKind != SliceBtnKind.None) ||
                            (hit != _hoverIndex) || (onPage != _hoverOnPage) ||
                            (onPage && Math.Abs(e.Y - _hoverMouseY) >= 1);
 
@@ -10169,11 +11925,14 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_dragIndex < 0)
+            if (_dragIndex < 0 && !_rotatingImage)
             {
                 _hoverIndex = -1;
+                _hoverPageIndex = -1;
+                _hoverBtnPage = -1;
                 _hoverBtnSlice = -1;
                 _hoverBtnKind = SliceBtnKind.None;
+                _hoverRotHandle = false;
                 _hoverOnPage = false;
                 Invalidate();
             }
@@ -10184,38 +11943,90 @@ namespace PdfSplitApp
             base.OnMouseDown(e);
             Focus();
 
-            if (_source == null)
+            if (_slots.Count == 0)
             {
                 if (e.Button == MouseButtons.Left && OnOpenRequested != null) OnOpenRequested();
                 return;
             }
 
-            // Priority 1: Floating slice action pill buttons (Rotate CCW / Rotate CW / Delete / Restore)
+            // Priority 1: Floating slice action pill buttons (Rotate CCW / Rotate CW / Delete / Restore) across ANY visible page!
             if (e.Button == MouseButtons.Left)
             {
                 var btn = HitTestSliceButton(e.Location);
                 if (btn.Kind != SliceBtnKind.None)
                 {
                     if (btn.Kind == SliceBtnKind.RotateCCW && OnRotateSlice != null)
-                        OnRotateSlice(btn.SliceIndex, -90);
+                        OnRotateSlice(btn.PageIndex, btn.SliceIndex, -90);
                     else if (btn.Kind == SliceBtnKind.RotateCW && OnRotateSlice != null)
-                        OnRotateSlice(btn.SliceIndex, 90);
+                        OnRotateSlice(btn.PageIndex, btn.SliceIndex, 90);
                     else if (btn.Kind == SliceBtnKind.Delete && OnDeleteSlice != null)
-                        OnDeleteSlice(btn.SliceIndex);
+                        OnDeleteSlice(btn.PageIndex, btn.SliceIndex);
                     else if (btn.Kind == SliceBtnKind.Restore && OnRestoreSlice != null)
-                        OnRestoreSlice(btn.SliceIndex);
+                        OnRestoreSlice(btn.PageIndex, btn.SliceIndex);
                     return;
                 }
             }
 
+            // Priority 1.5: Selected image handles (Delete 'x', Rotate lollipop handle, or 4 rotated corners) even if slightly outside page edge!
+            if (e.Button == MouseButtons.Left && _selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count)
+            {
+                if (!_selDeleteRect.IsEmpty && _selDeleteRect.Contains(e.Location))
+                {
+                    DeleteSelectedAnnotation();
+                    return;
+                }
+                if (HitTestImageRotateHandle(e.Location))
+                {
+                    var curPr = GetPageRect();
+                    if (!curPr.IsEmpty)
+                    {
+                        var im = _state.Annotations.Images[_selImageIdx];
+                        var cPts = im.GetCenterPts();
+                        var cRect = PdfRectToScreenRect(new RectangleF(cPts.X, cPts.Y, 0, 0), curPr);
+                        _rotCenterScreen = new PointF(cRect.X, cRect.Y);
+                        _rotLastPointerDeg = (float)(Math.Atan2(e.Y - _rotCenterScreen.Y, e.X - _rotCenterScreen.X) * (180.0 / Math.PI));
+                        _rotOrigDeg = im.RotationDeg;
+                        _rotAccumDeg = im.RotationDeg;
+                        _annotBeforeSnap = _state.Clone();
+                        _rotatingImage = true;
+                        Capture = true;
+                        Cursor = Cursors.Hand;
+                        Invalidate();
+                        return;
+                    }
+                }
+                int imgCornerFirst = HitTestImageCorner(e.Location);
+                if (imgCornerFirst >= 0)
+                {
+                    var im = _state.Annotations.Images[_selImageIdx];
+                    _annotBeforeSnap = _state.Clone();
+                    _resizingImgCorner = imgCornerFirst;
+                    _dragOrigImgRect = im.GetBoundsPts();
+                    _dragOrigImgRot = im.RotationDeg;
+                    _dragOrigImgCenter = im.GetCenterPts();
+                    Capture = true;
+                    Cursor = (imgCornerFirst == 0 || imgCornerFirst == 2) ? Cursors.SizeNWSE : Cursors.SizeNESW;
+                    return;
+                }
+            }
+
+            // Switch active edit page seamlessly when clicking a different visible page in continuous scroll!
+            int clickedPage = GetPageIndexAtScreenPt(e.Location);
+            if (clickedPage >= 0 && clickedPage != _pageIndex)
+            {
+                SwitchEditPage(clickedPage);
+                if (OnActiveEditPageChanged != null) OnActiveEditPageChanged(clickedPage);
+            }
+
             var pr = GetPageRect();
+            if (pr.IsEmpty) return;
 
             // Priority 2: Crop mode outer-border drag handles
             if (_cropMode && e.Button == MouseButtons.Left)
             {
                 var bounds = BuildSortedBounds();
                 int cs; CropHandle ch;
-                HitTestCropHandle(e.Location, pr, bounds, out cs, out ch);
+                HitTestCropHandle(e.Location, pr, _state, _pdfW, _pdfH, bounds, out cs, out ch);
                 if (ch != CropHandle.None && cs >= 0)
                 {
                     _cropDragSlice = cs;
@@ -10783,7 +12594,7 @@ namespace PdfSplitApp
                 }
                 _lassoPts.Clear();
 
-                if (pdfRect.Width >= 4f && pdfRect.Height >= 4f && HighResRegionCapturer != null)
+                if (pdfRect.Width >= 4f && pdfRect.Height >= 4f && HighResRegionCapturerForPage != null)
                 {
                     // Keep visible Photoshop-style marching-ants marquee locked on screen until Esc / new tool / new drag!
                     _hasPersistedSel = true;
@@ -10793,7 +12604,7 @@ namespace PdfSplitApp
                     _antsOffset = 0f;
                     if (_antsTimer != null && !_antsTimer.Enabled) _antsTimer.Start();
 
-                    Bitmap snip = HighResRegionCapturer(pdfRect);
+                    Bitmap snip = HighResRegionCapturerForPage(_pageIndex, pdfRect);
                     if (snip != null)
                     {
                         bool isUniform;
@@ -10835,6 +12646,23 @@ namespace PdfSplitApp
                 {
                     ClearPersistedAreaSelection();
                 }
+                Invalidate();
+                return;
+            }
+            if (_rotatingImage)
+            {
+                var before = _annotBeforeSnap;
+                bool rotChanged = false;
+                if (_selImageIdx >= 0 && _state.Annotations != null && _selImageIdx < _state.Annotations.Images.Count)
+                {
+                    var im = _state.Annotations.Images[_selImageIdx];
+                    rotChanged = Math.Abs(im.RotationDeg - _rotOrigDeg) >= 0.05f;
+                    if (OnImageRotationChanged != null) OnImageRotationChanged(im.RotationDeg);
+                }
+                _rotatingImage = false;
+                _annotBeforeSnap = null;
+                Capture = false;
+                if (rotChanged && before != null && OnAnnotationCommit != null) OnAnnotationCommit(before);
                 Invalidate();
                 return;
             }
@@ -11014,16 +12842,7 @@ namespace PdfSplitApp
 
         private List<double> BuildSortedBounds()
         {
-            var bounds = new List<double>();
-            bounds.Add(0.0);
-            if (_state.Cuts.Count > 0)
-            {
-                var copy = new List<double>(_state.Cuts);
-                copy.Sort();
-                bounds.AddRange(copy);
-            }
-            bounds.Add(_pdfH);
-            return bounds;
+            return BuildSortedBoundsFor(_state, _pdfH);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -11031,15 +12850,50 @@ namespace PdfSplitApp
             var g = e.Graphics;
             g.Clear(BackColor);
             _activeButtons.Clear();
+            _selDeleteRect = RectangleF.Empty;
+            _selResizeRect = RectangleF.Empty;
+            _selCutDelRect = RectangleF.Empty;
+            _rotHandleCenterPt = PointF.Empty;
+            for (int ci = 0; ci < 4; ci++) { _selWoCorners[ci] = RectangleF.Empty; _selImgCorners[ci] = RectangleF.Empty; _selImgCornerPts[ci] = PointF.Empty; }
 
-            if (_source == null)
+            if (_slots.Count == 0)
             {
                 DrawEmptyState(g);
                 return;
             }
 
-            _state.EnsureSync();
-            var pr = GetPageRect();
+            int firstVis, lastVis;
+            FindVisibleSlotRange(out firstVis, out lastVis);
+            if (firstVis < 0) return;
+
+            for (int si = firstVis; si <= lastVis; si++)
+            {
+                var sl = _slots[si];
+                var pr = GetPageRectForSlot(sl);
+                if (pr.IsEmpty) continue;
+                var st = GetStateForPage(sl.PageIndex);
+                bool isEditPage = (sl.PageIndex == _pageIndex);
+                PaintPageSlot(g, sl, st, pr, isEditPage);
+            }
+
+            // Hover tooltip for slice pill buttons
+            if (_hoverBtnKind != SliceBtnKind.None && _hoverBtnSlice >= 0)
+            {
+                string tip = "";
+                if (_hoverBtnKind == SliceBtnKind.RotateCCW) tip = "Rotate 90° Anti-Clockwise (Left)";
+                else if (_hoverBtnKind == SliceBtnKind.RotateCW) tip = "Rotate 90° Clockwise (Right)";
+                else if (_hoverBtnKind == SliceBtnKind.Delete) tip = "Delete Section #" + (_hoverBtnSlice + 1) + " (Warning)";
+                else if (_hoverBtnKind == SliceBtnKind.Restore) tip = "Restore Section #" + (_hoverBtnSlice + 1);
+
+                var sz = g.MeasureString(tip, _tagFont);
+                float tx = Math.Max(6, Math.Min(ClientSize.Width - sz.Width - 18, _hoverMouseX - sz.Width * 0.5f));
+                float ty = Math.Max(6, _hoverMouseY - 30);
+                DrawPill(g, tx, ty, tip, _badgeBg, Brushes.White, _tagFont);
+            }
+        }
+
+        private void PaintPageSlot(Graphics g, PageLayoutSlot sl, PageEditState st, Rectangle pr, bool isEditPage)
+        {
             int visLeft = Math.Max(0, pr.Left);
             int visTop = Math.Max(0, pr.Top);
             int visRight = Math.Min(ClientSize.Width, pr.Right);
@@ -11052,69 +12906,87 @@ namespace PdfSplitApp
                 g.FillRectangle(_paperBrush, visLeft, visTop, visRight - visLeft, visBottom - visTop);
             }
 
-            // Build slice boundaries (sorted for visual rendering even while dragging)
-            var bounds = BuildSortedBounds();
+            var bounds = BuildSortedBoundsFor(st, sl.PdfH);
             int sliceCount = bounds.Count - 1;
-            bool isDragging = _dragIndex >= 0;
+            bool isDragging = isEditPage && _dragIndex >= 0;
 
-            if (TileDrawer != null && visRight > visLeft && visBottom > visTop)
+            if (visRight > visLeft && visBottom > visTop)
             {
-                for (int s = 0; s < sliceCount; s++)
+                if (TileDrawer == null || sl.Source == null)
                 {
-                    double syTopPts = bounds[s];
-                    double syBotPts = bounds[s + 1];
-                    float sScreenTop = PdfYToScreenY(syTopPts, pr);
-                    float sScreenBot = PdfYToScreenY(syBotPts, pr);
-                    int sClipTop = (int)Math.Max(visTop, Math.Floor(sScreenTop));
-                    int sClipBot = (int)Math.Min(visBottom, Math.Ceiling(sScreenBot));
-                    if (sClipBot <= sClipTop) continue;
-
-                    int rot = (!isDragging && s < _state.SliceRotations.Count) ? _state.SliceRotations[s] : 0;
-                    bool isDel = (!isDragging && s < _state.SliceDeleted.Count) && _state.SliceDeleted[s];
-
-                    if (rot == 0)
+                    // Instant zero-blank progressive skeleton while tall page or tiles initialize off UI thread
+                    string skel = sl.TiledBuildFailed
+                        ? ("Page " + (sl.PageIndex + 1) + " preview unavailable")
+                        : ("Loading page " + (sl.PageIndex + 1) + "…");
+                    var sSz = g.MeasureString(skel, _badgeFont);
+                    float sx0 = (visLeft + visRight - sSz.Width) * 0.5f;
+                    float sy0 = (visTop + visBottom - sSz.Height) * 0.5f;
+                    if (visBottom - visTop > 40)
+                        g.DrawString(skel, _badgeFont, _skelTextBrush, sx0, sy0);
+                }
+                else
+                {
+                    for (int s = 0; s < sliceCount; s++)
                     {
-                        // Fast unrotated integer blit path (0.3 ms/frame!)
-                        DrawTilesInRange(g, pr, visLeft, visRight, sClipTop, sClipBot, false);
-                    }
-                    else
-                    {
-                        // Zero-lag instant rotated preview via GDI+ transform on cached tiles!
-                        float sliceH = Math.Max(1f, sScreenBot - sScreenTop);
-                        float sliceW = Math.Max(1f, pr.Width);
-                        var gs = g.Save();
-                        g.SetClip(new Rectangle(visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop));
-                        g.FillRectangle(_matteBrush, visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop);
+                        double syTopPts = bounds[s];
+                        double syBotPts = bounds[s + 1];
+                        float sScreenTop = (float)(pr.Top + syTopPts * (pr.Height / Math.Max(1.0, sl.PdfH)));
+                        float sScreenBot = (float)(pr.Top + syBotPts * (pr.Height / Math.Max(1.0, sl.PdfH)));
+                        int sClipTop = (int)Math.Max(visTop, Math.Floor(sScreenTop));
+                        int sClipBot = (int)Math.Min(visBottom, Math.Ceiling(sScreenBot));
+                        if (sClipBot <= sClipTop) continue;
 
-                        float cx = pr.Left + sliceW * 0.5f;
-                        float cy = sScreenTop + sliceH * 0.5f;
-                        float fit = (rot == 90 || rot == 270)
-                            ? Math.Min(sliceW / sliceH, sliceH / sliceW) * 0.96f
-                            : 1.0f;
+                        int rot = (!isDragging && s < st.SliceRotations.Count) ? st.SliceRotations[s] : 0;
+                        bool isDel = (!isDragging && s < st.SliceDeleted.Count) && st.SliceDeleted[s];
 
-                        g.TranslateTransform(cx, cy);
-                        g.RotateTransform(rot);
-                        if (fit != 1.0f) g.ScaleTransform(fit, fit);
-                        g.TranslateTransform(-cx, -cy);
-                        g.InterpolationMode = InterpolationMode.Bilinear;
-
-                        DrawTilesInRange(g, pr, pr.Left, pr.Right, (int)Math.Floor(sScreenTop), (int)Math.Ceiling(sScreenBot), true);
-                        g.Restore(gs);
-                    }
-
-                    // Deleted slice soft red overlay + diagonal hatch + centered badge
-                    if (isDel)
-                    {
-                        var delRect = new Rectangle(visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop);
-                        g.FillRectangle(_delOverlay, delRect);
-                        g.FillRectangle(_delHatch, delRect);
-                        if (sClipBot - sClipTop >= 40)
+                        if (rot == 0)
                         {
-                            float midY = (sClipTop + sClipBot) * 0.5f;
-                            string msg = "DELETED — Excluded from Output";
-                            var sz = g.MeasureString(msg, _badgeFont);
-                            DrawPill(g, (visLeft + visRight - sz.Width - 12) * 0.5f, midY - sz.Height * 0.5f - 2,
-                                msg, _delBannerBg, Brushes.White, _badgeFont);
+                            bool drewAny = DrawTilesInRange(g, sl, pr, visLeft, visRight, sClipTop, sClipBot, false);
+                            if (!drewAny && sClipBot - sClipTop > 40)
+                            {
+                                string skel = "Page " + (sl.PageIndex + 1);
+                                var sSz = g.MeasureString(skel, _badgeFont);
+                                g.DrawString(skel, _badgeFont, _skelTextBrush,
+                                    (visLeft + visRight - sSz.Width) * 0.5f, (sClipTop + sClipBot - sSz.Height) * 0.5f);
+                            }
+                        }
+                        else
+                        {
+                            float sliceH = Math.Max(1f, sScreenBot - sScreenTop);
+                            float sliceW = Math.Max(1f, pr.Width);
+                            var gs = g.Save();
+                            g.SetClip(new Rectangle(visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop));
+                            g.FillRectangle(_matteBrush, visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop);
+
+                            float cx = pr.Left + sliceW * 0.5f;
+                            float cy = sScreenTop + sliceH * 0.5f;
+                            float fit = (rot == 90 || rot == 270)
+                                ? Math.Min(sliceW / sliceH, sliceH / sliceW) * 0.96f
+                                : 1.0f;
+
+                            g.TranslateTransform(cx, cy);
+                            g.RotateTransform(rot);
+                            if (fit != 1.0f) g.ScaleTransform(fit, fit);
+                            g.TranslateTransform(-cx, -cy);
+                            g.InterpolationMode = InterpolationMode.Bilinear;
+
+                            DrawTilesInRange(g, sl, pr, pr.Left, pr.Right, (int)Math.Floor(sScreenTop), (int)Math.Ceiling(sScreenBot), true);
+                            g.Restore(gs);
+                        }
+
+                        if (isDel)
+                        {
+                            var delRect = new Rectangle(visLeft, sClipTop, visRight - visLeft, sClipBot - sClipTop);
+                            g.FillRectangle(_delOverlay, delRect);
+                            g.FillRectangle(_delHatch, delRect);
+                            if (sClipBot - sClipTop >= 40)
+                            {
+                                float midY = (sClipTop + sClipBot) * 0.5f;
+                                string msg = "DELETED — Excluded from Output";
+                                var sz = g.MeasureString(msg, _badgeFont);
+                                DrawPill(g, (visLeft + visRight - sz.Width - 12) * 0.5f, midY - sz.Height * 0.5f - 2,
+                                    msg, _delBannerBg, Brushes.White, _badgeFont);
+                            }
                         }
                     }
                 }
@@ -11137,233 +13009,210 @@ namespace PdfSplitApp
 
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            // Draw live PDF Annotations (TRUE Adobe Multiply for Highlighters -> 100% crisp black text even at 100% opacity!)
-            _selDeleteRect = RectangleF.Empty;
-            _selResizeRect = RectangleF.Empty;
-            if (_state.Annotations != null && _state.Annotations.HasAny && visRight > visLeft && visBottom > visTop)
+            // Annotations on every visible page
+            if (st.Annotations != null && st.Annotations.HasAny && visRight > visLeft && visBottom > visTop)
             {
-                double sx = pr.Width / Math.Max(1.0, _pdfW);
-                double sy = pr.Height / Math.Max(1.0, _pdfH);
+                double sx = pr.Width / Math.Max(1.0, sl.PdfW);
+                double sy = pr.Height / Math.Max(1.0, sl.PdfH);
                 float avgScale = (float)((sx + sy) * 0.5);
                 var ags = g.Save();
                 g.SetClip(new Rectangle(visLeft, visTop, visRight - visLeft, visBottom - visTop));
 
-                // 0) Render Whiteout Boxes & opaque Page-Eraser Brush strokes FIRST
-                if (_state.Annotations.HasErasers)
-                {
-                    AnnotationRenderer.DrawErasersOnGraphics(g, _state.Annotations, 0, 0, pr.Left, pr.Top, sx, sy);
-                }
+                if (st.Annotations.HasErasers)
+                    AnnotationRenderer.DrawErasersOnGraphics(g, st.Annotations, 0, 0, pr.Left, pr.Top, sx, sy);
 
-                // 0.5) Render Pasted / Dropped / Copied Area Images (144 FPS cached seamless Alpha/BgMatch!)
-                if (_state.Annotations.Images != null && _state.Annotations.Images.Count > 0)
-                {
-                    AnnotationRenderer.DrawImagesOnGraphics(g, _state.Annotations, 0, 0, pr.Left, pr.Top, sx, sy, _draggingImage || _resizingImgCorner >= 0);
-                }
+                if (st.Annotations.Images != null && st.Annotations.Images.Count > 0)
+                    AnnotationRenderer.DrawImagesOnGraphics(g, st.Annotations, 0, 0, pr.Left, pr.Top, sx, sy,
+                        isEditPage && (_draggingImage || _resizingImgCorner >= 0 || _rotatingImage));
 
-                // 1) Render Highlighters via TRUE Adobe Multiply directly on cached PDF pixels!
                 bool hasHi = false;
-                for (int i = 0; i < _state.Annotations.Strokes.Count; i++)
+                for (int i = 0; i < st.Annotations.Strokes.Count; i++)
                 {
-                    if (_state.Annotations.Strokes[i].IsHighlighter && !_state.Annotations.Strokes[i].IsEraser) { hasHi = true; break; }
+                    if (st.Annotations.Strokes[i].IsHighlighter && !st.Annotations.Strokes[i].IsEraser) { hasHi = true; break; }
                 }
                 if (hasHi)
-                {
-                    DrawMultiplyHighlightersOnCanvas(g, pr, bounds, visLeft, visTop, visRight, visBottom, sx, sy, avgScale, isDragging);
-                }
+                    DrawMultiplyHighlightersOnCanvas(g, sl, st, pr, bounds, visLeft, visTop, visRight, visBottom, sx, sy, avgScale, isDragging);
 
-                // 2) Render Pen, replacement Text, Tick, Cross crisp on top!
-                AnnotationRenderer.DrawOnGraphics(g, _state.Annotations, 0, 0, pr.Left, pr.Top, sx, sy, _editingTextIdx, hasHi, true);
+                AnnotationRenderer.DrawOnGraphics(g, st.Annotations, 0, 0, pr.Left, pr.Top, sx, sy, isEditPage ? _editingTextIdx : -1, hasHi, true);
                 g.Restore(ags);
 
-                // Selection box + red delete 'x' + Adobe corner handles on selected Text / Symbol / Highlighter / Pen / Whiteout / Image
-                for (int ci = 0; ci < 4; ci++) { _selWoCorners[ci] = RectangleF.Empty; _selImgCorners[ci] = RectangleF.Empty; }
-                if (_editingTextIdx < 0 && _selTextIdx >= 0 && _selTextIdx < _state.Annotations.Texts.Count)
+                // Selection box + handles + rotate lollipop ONLY on active edit page
+                if (isEditPage)
                 {
-                    var ta = _state.Annotations.Texts[_selTextIdx];
-                    var sr = PdfRectToScreenRect(ta.MeasureBoundsPts(g), pr);
-                    sr.Inflate(4, 3);
-                    g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                    DrawSelDeleteBtn(g, sr.Right, sr.Top);
-                }
-                else if (_selSymIdx >= 0 && _selSymIdx < _state.Annotations.Symbols.Count)
-                {
-                    var sym = _state.Annotations.Symbols[_selSymIdx];
-                    var sr = PdfRectToScreenRect(sym.GetBoundsPts(), pr);
-                    sr.Inflate(4, 4);
-                    g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                    DrawSelDeleteBtn(g, sr.Right, sr.Top);
-                    var hr = new RectangleF(sr.Right - 4.5f, sr.Bottom - 4.5f, 9f, 9f);
-                    g.FillRectangle(_selHandleBrush, hr);
-                    g.DrawRectangle(_selHandlePen, hr.X, hr.Y, hr.Width, hr.Height);
-                    _selResizeRect = new RectangleF(hr.X - 4, hr.Y - 4, hr.Width + 8, hr.Height + 8);
-                }
-                else if (_selImageIdx >= 0 && _selImageIdx < _state.Annotations.Images.Count)
-                {
-                    var im = _state.Annotations.Images[_selImageIdx];
-                    var sr = PdfRectToScreenRect(im.GetBoundsPts(), pr);
-                    g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                    DrawCornerDot(g, sr.Left, sr.Top);
-                    DrawCornerDot(g, sr.Right, sr.Top);
-                    DrawCornerDot(g, sr.Right, sr.Bottom);
-                    DrawCornerDot(g, sr.Left, sr.Bottom);
-                    _selImgCorners[0] = new RectangleF(sr.Left - 9, sr.Top - 9, 18, 18);
-                    _selImgCorners[1] = new RectangleF(sr.Right - 9, sr.Top - 9, 18, 18);
-                    _selImgCorners[2] = new RectangleF(sr.Right - 9, sr.Bottom - 9, 18, 18);
-                    _selImgCorners[3] = new RectangleF(sr.Left - 9, sr.Bottom - 9, 18, 18);
-                    DrawSelDeleteBtn(g, sr.Right + 11f, sr.Top - 11f);
-                    if (_resizingImgCorner >= 0)
+                    for (int ci = 0; ci < 4; ci++) { _selWoCorners[ci] = RectangleF.Empty; _selImgCorners[ci] = RectangleF.Empty; _selImgCornerPts[ci] = PointF.Empty; }
+                    if (_editingTextIdx < 0 && _selTextIdx >= 0 && _selTextIdx < st.Annotations.Texts.Count)
                     {
-                        string dimTxt = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm",
-                            im.WidthPts * PT_TO_MM, im.HeightPts * PT_TO_MM);
-                        DrawPill(g, sr.Left, Math.Max(4, sr.Bottom + 6), dimTxt, _badgeBg, Brushes.White, _tagFont);
-                    }
-                }
-                else if (_selWhiteoutIdx >= 0 && _selWhiteoutIdx < _state.Annotations.Whiteouts.Count)
-                {
-                    var wo = _state.Annotations.Whiteouts[_selWhiteoutIdx];
-                    var sr = PdfRectToScreenRect(wo.GetBoundsPts(), pr);
-                    g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                    DrawCornerDot(g, sr.Left, sr.Top);
-                    DrawCornerDot(g, sr.Right, sr.Top);
-                    DrawCornerDot(g, sr.Right, sr.Bottom);
-                    DrawCornerDot(g, sr.Left, sr.Bottom);
-                    _selWoCorners[0] = new RectangleF(sr.Left - 7, sr.Top - 7, 14, 14);
-                    _selWoCorners[1] = new RectangleF(sr.Right - 7, sr.Top - 7, 14, 14);
-                    _selWoCorners[2] = new RectangleF(sr.Right - 7, sr.Bottom - 7, 14, 14);
-                    _selWoCorners[3] = new RectangleF(sr.Left - 7, sr.Bottom - 7, 14, 14);
-                    DrawSelDeleteBtn(g, sr.Right + 9f, sr.Top - 9f);
-                }
-                else if (_selStrokeIdx >= 0 && _selStrokeIdx < _state.Annotations.Strokes.Count)
-                {
-                    var st = _state.Annotations.Strokes[_selStrokeIdx];
-                    var sbPts = st.GetBoundsPts();
-                    if (!sbPts.IsEmpty)
-                    {
-                        var sr = PdfRectToScreenRect(sbPts, pr);
-                        sr.Inflate(2, 2);
+                        var ta = st.Annotations.Texts[_selTextIdx];
+                        var sr = PdfRectToScreenRect(ta.MeasureBoundsPts(g), pr);
+                        sr.Inflate(4, 3);
                         g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                        // Crisp Adobe-style small corner circles
-                        DrawCornerDot(g, sr.Left, sr.Top);
-                        DrawCornerDot(g, sr.Left, sr.Bottom);
-                        DrawCornerDot(g, sr.Right, sr.Bottom);
                         DrawSelDeleteBtn(g, sr.Right, sr.Top);
                     }
-                }
-            }
-
-            // Persistent Copied Area Marquee (animated white+blue marching ants until Esc / new drag / tool switch!)
-            if (!_selectingArea && _hasPersistedSel && _persistedSelRect.Width > 1f && _persistedSelRect.Height > 1f)
-            {
-                var sr = PdfRectToScreenRect(_persistedSelRect, pr);
-                using (var mFill = new SolidBrush(Color.FromArgb(18, 37, 99, 235)))
-                using (var wPen = new Pen(Color.FromArgb(230, 255, 255, 255), 1.8f))
-                using (var bPen = new Pen(Color.FromArgb(235, 37, 99, 235), 1.6f) { DashStyle = DashStyle.Custom, DashPattern = new float[] { 4f, 4f }, DashOffset = _antsOffset })
-                {
-                    if (_persistedSelNormPoly != null && _persistedSelNormPoly.Length >= 3)
+                    else if (_selSymIdx >= 0 && _selSymIdx < st.Annotations.Symbols.Count)
                     {
-                        var pts = new PointF[_persistedSelNormPoly.Length];
-                        for (int i = 0; i < pts.Length; i++)
-                            pts[i] = new PointF(sr.X + _persistedSelNormPoly[i].X * sr.Width, sr.Y + _persistedSelNormPoly[i].Y * sr.Height);
-                        g.FillPolygon(mFill, pts);
-                        g.DrawPolygon(wPen, pts);
-                        g.DrawPolygon(bPen, pts);
+                        var sym = st.Annotations.Symbols[_selSymIdx];
+                        var sr = PdfRectToScreenRect(sym.GetBoundsPts(), pr);
+                        sr.Inflate(4, 4);
+                        g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
+                        DrawSelDeleteBtn(g, sr.Right, sr.Top);
+                        var hr = new RectangleF(sr.Right - 4.5f, sr.Bottom - 4.5f, 9f, 9f);
+                        g.FillRectangle(_selHandleBrush, hr);
+                        g.DrawRectangle(_selHandlePen, hr.X, hr.Y, hr.Width, hr.Height);
+                        _selResizeRect = new RectangleF(hr.X - 4, hr.Y - 4, hr.Width + 8, hr.Height + 8);
                     }
-                    else if (_persistedSelIsEllipse)
+                    else if (_selImageIdx >= 0 && _selImageIdx < st.Annotations.Images.Count)
                     {
-                        g.FillEllipse(mFill, sr);
-                        g.DrawEllipse(wPen, sr);
-                        g.DrawEllipse(bPen, sr);
+                        DrawSelectedImageOverlay(g, st.Annotations.Images[_selImageIdx], pr);
                     }
-                    else
+                    else if (_selWhiteoutIdx >= 0 && _selWhiteoutIdx < st.Annotations.Whiteouts.Count)
                     {
-                        g.FillRectangle(mFill, sr);
-                        g.DrawRectangle(wPen, sr.X, sr.Y, sr.Width, sr.Height);
-                        g.DrawRectangle(bPen, sr.X, sr.Y, sr.Width, sr.Height);
+                        var wo = st.Annotations.Whiteouts[_selWhiteoutIdx];
+                        var sr = PdfRectToScreenRect(wo.GetBoundsPts(), pr);
+                        g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
+                        DrawCornerDot(g, sr.Left, sr.Top);
+                        DrawCornerDot(g, sr.Right, sr.Top);
+                        DrawCornerDot(g, sr.Right, sr.Bottom);
+                        DrawCornerDot(g, sr.Left, sr.Bottom);
+                        _selWoCorners[0] = new RectangleF(sr.Left - 7, sr.Top - 7, 14, 14);
+                        _selWoCorners[1] = new RectangleF(sr.Right - 7, sr.Top - 7, 14, 14);
+                        _selWoCorners[2] = new RectangleF(sr.Right - 7, sr.Bottom - 7, 14, 14);
+                        _selWoCorners[3] = new RectangleF(sr.Left - 7, sr.Bottom - 7, 14, 14);
+                        DrawSelDeleteBtn(g, sr.Right + 9f, sr.Top - 9f);
                     }
-                }
-                string badge = _areaAutoCut
-                    ? "✓ Cut & Copied  •  Ctrl+V: Paste  •  Esc: Clear"
-                    : "✓ Copied  •  Ctrl+V: Paste  •  Esc: Clear";
-                DrawPill(g, Math.Max(4, sr.Left), Math.Max(4, sr.Top - 22), badge, _badgeBg, Brushes.White, _tagFont);
-            }
-
-            // Live SelectArea marquee preview (Rect / Round / Custom Freehand Lasso)
-            if (_selectingArea)
-            {
-                using (var mFill = new SolidBrush(Color.FromArgb(30, 37, 99, 235)))
-                using (var mPen = new Pen(Color.FromArgb(220, 37, 99, 235), 1.6f) { DashStyle = DashStyle.Dash, DashPattern = new float[] { 4f, 3f } })
-                {
-                    if (_areaShape == AreaSelectShape.Lasso && _lassoPts.Count >= 2)
+                    else if (_selStrokeIdx >= 0 && _selStrokeIdx < st.Annotations.Strokes.Count)
                     {
-                        var pts = new PointF[_lassoPts.Count];
-                        for (int i = 0; i < _lassoPts.Count; i++)
+                        var strk = st.Annotations.Strokes[_selStrokeIdx];
+                        var sbPts = strk.GetBoundsPts();
+                        if (!sbPts.IsEmpty)
                         {
-                            var p = PdfRectToScreenRect(new RectangleF(_lassoPts[i].X, _lassoPts[i].Y, 0, 0), pr);
-                            pts[i] = new PointF(p.X, p.Y);
-                        }
-                        if (pts.Length >= 3) g.FillPolygon(mFill, pts);
-                        g.DrawPolygon(mPen, pts);
-                    }
-                    else
-                    {
-                        float rx = Math.Min(_areaStartPts.X, _areaCurPts.X);
-                        float ry = Math.Min(_areaStartPts.Y, _areaCurPts.Y);
-                        float rw = Math.Abs(_areaCurPts.X - _areaStartPts.X);
-                        float rh = Math.Abs(_areaCurPts.Y - _areaStartPts.Y);
-                        var sr = PdfRectToScreenRect(new RectangleF(rx, ry, rw, rh), pr);
-                        if (sr.Width > 1 && sr.Height > 1)
-                        {
-                            if (_areaShape == AreaSelectShape.Round)
-                            {
-                                g.FillEllipse(mFill, sr);
-                                g.DrawEllipse(mPen, sr);
-                            }
-                            else
-                            {
-                                g.FillRectangle(mFill, sr);
-                                g.DrawRectangle(mPen, sr.X, sr.Y, sr.Width, sr.Height);
-                            }
-                            string dim = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm  •  Release to Copy",
-                                rw * PT_TO_MM, rh * PT_TO_MM);
-                            DrawPill(g, sr.Left, Math.Max(4, sr.Top - 21), dim, _badgeBg, Brushes.White, _tagFont);
+                            var sr = PdfRectToScreenRect(sbPts, pr);
+                            sr.Inflate(2, 2);
+                            g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
+                            DrawCornerDot(g, sr.Left, sr.Top);
+                            DrawCornerDot(g, sr.Left, sr.Bottom);
+                            DrawCornerDot(g, sr.Right, sr.Bottom);
+                            DrawSelDeleteBtn(g, sr.Right, sr.Top);
                         }
                     }
                 }
             }
 
-            // External Image drag-and-drop overlay on open PDF page
-            if (_extImgHover)
+            if (isEditPage)
             {
-                using (var db = new SolidBrush(Color.FromArgb(14, 37, 99, 235)))
-                using (var dp = new Pen(Color.FromArgb(200, 37, 99, 235), 2.5f) { DashStyle = DashStyle.Dash })
+                // Persistent Copied Area Marquee
+                if (!_selectingArea && _hasPersistedSel && _persistedSelRect.Width > 1f && _persistedSelRect.Height > 1f)
                 {
-                    g.FillRectangle(db, ClientRectangle);
-                    g.DrawRectangle(dp, 3, 3, Math.Max(1, ClientSize.Width - 7), Math.Max(1, ClientSize.Height - 7));
+                    var sr = PdfRectToScreenRect(_persistedSelRect, pr);
+                    using (var mFill = new SolidBrush(Color.FromArgb(18, 37, 99, 235)))
+                    using (var wPen = new Pen(Color.FromArgb(230, 255, 255, 255), 1.8f))
+                    using (var bPen = new Pen(Color.FromArgb(235, 37, 99, 235), 1.6f) { DashStyle = DashStyle.Custom, DashPattern = new float[] { 4f, 4f }, DashOffset = _antsOffset })
+                    {
+                        if (_persistedSelNormPoly != null && _persistedSelNormPoly.Length >= 3)
+                        {
+                            var pts = new PointF[_persistedSelNormPoly.Length];
+                            for (int i = 0; i < pts.Length; i++)
+                                pts[i] = new PointF(sr.X + _persistedSelNormPoly[i].X * sr.Width, sr.Y + _persistedSelNormPoly[i].Y * sr.Height);
+                            g.FillPolygon(mFill, pts);
+                            g.DrawPolygon(wPen, pts);
+                            g.DrawPolygon(bPen, pts);
+                        }
+                        else if (_persistedSelIsEllipse)
+                        {
+                            g.FillEllipse(mFill, sr);
+                            g.DrawEllipse(wPen, sr);
+                            g.DrawEllipse(bPen, sr);
+                        }
+                        else
+                        {
+                            g.FillRectangle(mFill, sr);
+                            g.DrawRectangle(wPen, sr.X, sr.Y, sr.Width, sr.Height);
+                            g.DrawRectangle(bPen, sr.X, sr.Y, sr.Width, sr.Height);
+                        }
+                    }
+                    string badge = _areaAutoCut
+                        ? "✓ Cut & Copied  •  Ctrl+V: Paste  •  Esc: Clear"
+                        : "✓ Copied  •  Ctrl+V: Paste  •  Esc: Clear";
+                    DrawPill(g, Math.Max(4, sr.Left), Math.Max(4, sr.Top - 22), badge, _badgeBg, Brushes.White, _tagFont);
                 }
-                DrawPill(g, Math.Max(8, _extImgDropPt.X - 60), Math.Max(8, _extImgDropPt.Y - 28),
-                    "Drop image here (Auto-Blend)", _badgeBg, Brushes.White, _badgeFont);
+
+                // Live SelectArea marquee preview
+                if (_selectingArea)
+                {
+                    using (var mFill = new SolidBrush(Color.FromArgb(30, 37, 99, 235)))
+                    using (var mPen = new Pen(Color.FromArgb(220, 37, 99, 235), 1.6f) { DashStyle = DashStyle.Dash, DashPattern = new float[] { 4f, 3f } })
+                    {
+                        if (_areaShape == AreaSelectShape.Lasso && _lassoPts.Count >= 2)
+                        {
+                            var pts = new PointF[_lassoPts.Count];
+                            for (int i = 0; i < _lassoPts.Count; i++)
+                            {
+                                var p = PdfRectToScreenRect(new RectangleF(_lassoPts[i].X, _lassoPts[i].Y, 0, 0), pr);
+                                pts[i] = new PointF(p.X, p.Y);
+                            }
+                            if (pts.Length >= 3) g.FillPolygon(mFill, pts);
+                            g.DrawPolygon(mPen, pts);
+                        }
+                        else
+                        {
+                            float rx = Math.Min(_areaStartPts.X, _areaCurPts.X);
+                            float ry = Math.Min(_areaStartPts.Y, _areaCurPts.Y);
+                            float rw = Math.Abs(_areaCurPts.X - _areaStartPts.X);
+                            float rh = Math.Abs(_areaCurPts.Y - _areaStartPts.Y);
+                            var sr = PdfRectToScreenRect(new RectangleF(rx, ry, rw, rh), pr);
+                            if (sr.Width > 1 && sr.Height > 1)
+                            {
+                                if (_areaShape == AreaSelectShape.Round)
+                                {
+                                    g.FillEllipse(mFill, sr);
+                                    g.DrawEllipse(mPen, sr);
+                                }
+                                else
+                                {
+                                    g.FillRectangle(mFill, sr);
+                                    g.DrawRectangle(mPen, sr.X, sr.Y, sr.Width, sr.Height);
+                                }
+                                string dim = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm  •  Release to Copy",
+                                    rw * PT_TO_MM, rh * PT_TO_MM);
+                                DrawPill(g, sr.Left, Math.Max(4, sr.Top - 21), dim, _badgeBg, Brushes.White, _tagFont);
+                            }
+                        }
+                    }
+                }
+
+                // External Image drag-and-drop overlay
+                if (_extImgHover)
+                {
+                    using (var db = new SolidBrush(Color.FromArgb(14, 37, 99, 235)))
+                    using (var dp = new Pen(Color.FromArgb(200, 37, 99, 235), 2.5f) { DashStyle = DashStyle.Dash })
+                    {
+                        g.FillRectangle(db, ClientRectangle);
+                        g.DrawRectangle(dp, 3, 3, Math.Max(1, ClientSize.Width - 7), Math.Max(1, ClientSize.Height - 7));
+                    }
+                    DrawPill(g, Math.Max(8, _extImgDropPt.X - 60), Math.Max(8, _extImgDropPt.Y - 28),
+                        "Drop image here (Auto-Blend)", _badgeBg, Brushes.White, _badgeFont);
+                }
+
+                // Live dimension pill while dragging Whiteout Box
+                if (_drawingWhiteout && _activeWhiteout != null && _activeWhiteout.WidthPts > 3f && _activeWhiteout.HeightPts > 3f)
+                {
+                    var sr = PdfRectToScreenRect(_activeWhiteout.GetBoundsPts(), pr);
+                    g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
+                    string dim = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm",
+                        _activeWhiteout.WidthPts * PT_TO_MM, _activeWhiteout.HeightPts * PT_TO_MM);
+                    DrawPill(g, sr.Left, Math.Max(4, sr.Top - 20), dim, _badgeBg, Brushes.White, _tagFont);
+                }
             }
 
-            // Live dimension pill while dragging Whiteout Box
-            if (_drawingWhiteout && _activeWhiteout != null && _activeWhiteout.WidthPts > 3f && _activeWhiteout.HeightPts > 3f)
+            // Live cursor preview for Eraser & Tick/Cross on hovered page
+            if (isEditPage && _hoverOnPage && _hoverPageIndex == sl.PageIndex && !_cropMode && _activeStroke == null &&
+                !_drawingWhiteout && !_selectingArea && !_draggingImage && !_rotatingImage && _resizingImgCorner < 0 &&
+                !_draggingText && !_draggingSym && !_resizingSym && !_draggingWhiteout)
             {
-                var sr = PdfRectToScreenRect(_activeWhiteout.GetBoundsPts(), pr);
-                g.DrawRectangle(_selDashPen, sr.X, sr.Y, sr.Width, sr.Height);
-                string dim = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm",
-                    _activeWhiteout.WidthPts * PT_TO_MM, _activeWhiteout.HeightPts * PT_TO_MM);
-                DrawPill(g, sr.Left, Math.Max(4, sr.Top - 20), dim, _badgeBg, Brushes.White, _tagFont);
-            }
-
-            // Live cursor preview for Eraser (Brush/Box/Annot + Eyedropper Magnified Loupe!) & Tick/Cross stamp ghost
-            if (_hoverOnPage && !_cropMode && _activeStroke == null && !_drawingWhiteout && !_selectingArea && !_draggingImage && _resizingImgCorner < 0 && !_draggingText && !_draggingSym && !_resizingSym && !_draggingWhiteout)
-            {
-                float avgScale = (float)(pr.Width / Math.Max(1.0, _pdfW));
+                float avgScale = (float)(pr.Width / Math.Max(1.0, sl.PdfW));
                 if (_tool == AnnotationTool.Eraser)
                 {
                     if (IsEyedropperPreviewActive())
-                    {
                         DrawEyedropperLoupe(g, pr, new Point(_hoverMouseX, _hoverMouseY));
-                    }
                     else if (_eraserMode == EraserMode.Brush)
                     {
                         float dia = Math.Max(5f, _eraserRadiusPts * avgScale);
@@ -11400,33 +13249,28 @@ namespace PdfSplitApp
                 }
             }
 
-            // Slice height tags (left margin subtle tag so right side above red line is clean for Rotate+Delete pill!)
-            DrawSliceHeightTags(g, pr, bounds);
+            // Slice height tags, A4 split hints, aim guide, red cut lines, crop overlays, slice action pills
+            DrawSliceHeightTags(g, sl, st, pr, bounds);
+            DrawA4SplitHints(g, sl, st, pr, bounds, visLeft, visTop, visRight, visBottom);
 
-            // Auto A4 Portrait / Landscape horizontal split hint guides (visual only — drawn beneath red cut lines & pills!)
-            DrawA4SplitHints(g, pr, bounds, visLeft, visTop, visRight, visBottom);
-
-            // Faint aim guide line ONLY when SplitLine tool is active!
-            if (_tool == AnnotationTool.SplitLine &&
+            if (_tool == AnnotationTool.SplitLine && _hoverPageIndex == sl.PageIndex &&
                 _hoverOnPage && _hoverIndex < 0 && _dragIndex < 0 && _hoverBtnKind == SliceBtnKind.None &&
                 _hoverMouseY > pr.Top && _hoverMouseY < pr.Bottom)
             {
                 g.DrawLine(_guidePen, visLeft, _hoverMouseY, visRight, _hoverMouseY);
-                double yMm = ScreenYToPdfY(_hoverMouseY, pr) * PT_TO_MM;
+                double yMm = (sl.PdfH > 0 ? (_hoverMouseY - pr.Top) * (sl.PdfH / pr.Height) : 0) * PT_TO_MM;
                 DrawPill(g, visLeft + 8, _hoverMouseY - 12,
                     yMm.ToString("0.0", CultureInfo.InvariantCulture) + " mm  •  Click to split",
                     _badgeBg, Brushes.White, _tagFont);
             }
 
-            // Draw visible red cut lines (supports Select + Blue-ringed handles + red '×' chip + Delete key + ↑/↓ nudge!)
-            _selCutDelRect = RectangleF.Empty;
-            for (int i = 0; i < _state.Cuts.Count; i++)
+            for (int i = 0; i < st.Cuts.Count; i++)
             {
-                float ly = PdfYToScreenY(_state.Cuts[i], pr);
+                float ly = (float)(pr.Top + st.Cuts[i] * (pr.Height / Math.Max(1.0, sl.PdfH)));
                 if (ly < -30 || ly > ClientSize.Height + 30) continue;
 
-                bool selected = (i == _selCutIdx);
-                bool active = selected || (i == _dragIndex) || (i == _hoverIndex && _dragIndex < 0);
+                bool selected = isEditPage && (i == _selCutIdx);
+                bool active = selected || (isEditPage && i == _dragIndex) || (isEditPage && i == _hoverIndex && _dragIndex < 0);
                 var pen = active ? _redActivePen : _redPen;
 
                 if (selected)
@@ -11444,7 +13288,6 @@ namespace PdfSplitApp
                     g.FillEllipse(_selHandleBrush, visRight - hr, ly - hr, hr * 2, hr * 2);
                     g.DrawEllipse(_selHandlePen, visRight - hr, ly - hr, hr * 2, hr * 2);
 
-                    // Clickable red '×' delete chip at right side of selected split line
                     float dx = Math.Min(ClientSize.Width - 16f, visRight - 22f);
                     float dy = ly;
                     var dr = new RectangleF(dx - 9f, dy - 9f, 18f, 18f);
@@ -11464,9 +13307,9 @@ namespace PdfSplitApp
 
                 if (active)
                 {
-                    double yMm = _state.Cuts[i] * PT_TO_MM;
-                    double pct = (_pdfH > 0) ? (_state.Cuts[i] / _pdfH * 100.0) : 0;
-                    string msg = (i == _dragIndex)
+                    double yMm = st.Cuts[i] * PT_TO_MM;
+                    double pct = (sl.PdfH > 0) ? (st.Cuts[i] / sl.PdfH * 100.0) : 0;
+                    string msg = (isEditPage && i == _dragIndex)
                         ? string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  ({1:0}%)", yMm, pct)
                         : (selected
                             ? string.Format(CultureInfo.InvariantCulture, "↕  {0:0.0} mm  •  Del: Delete  •  ↑/↓: Nudge  •  Drag: Adjust", yMm)
@@ -11477,36 +13320,81 @@ namespace PdfSplitApp
                 }
             }
 
-            // Outer-border Crop Overlay & Handles (blue draggable frame in Crop mode, subtle preview when Crop mode OFF)
             if (!isDragging)
             {
-                DrawCropOverlays(g, pr, bounds, visLeft, visTop, visRight, visBottom);
-            }
-
-            // Floating Rotate (CCW / CW) + Delete / Restore Action Pill for EVERY slice!
-            if (!isDragging)
-            {
-                DrawSliceActionPills(g, pr, bounds, visTop, visRight, visBottom);
-            }
-
-            // Hover tooltip for pill buttons
-            if (_hoverBtnKind != SliceBtnKind.None && _hoverBtnSlice >= 0)
-            {
-                string tip = "";
-                if (_hoverBtnKind == SliceBtnKind.RotateCCW) tip = "Rotate 90° Anti-Clockwise (Left)";
-                else if (_hoverBtnKind == SliceBtnKind.RotateCW) tip = "Rotate 90° Clockwise (Right)";
-                else if (_hoverBtnKind == SliceBtnKind.Delete) tip = "Delete Section #" + (_hoverBtnSlice + 1) + " (Warning)";
-                else if (_hoverBtnKind == SliceBtnKind.Restore) tip = "Restore Section #" + (_hoverBtnSlice + 1);
-
-                var sz = g.MeasureString(tip, _tagFont);
-                float tx = Math.Max(6, Math.Min(ClientSize.Width - sz.Width - 18, _hoverMouseX - sz.Width * 0.5f));
-                float ty = Math.Max(6, _hoverMouseY - 30);
-                DrawPill(g, tx, ty, tip, _badgeBg, Brushes.White, _tagFont);
+                DrawCropOverlays(g, sl, st, pr, bounds, visLeft, visTop, visRight, visBottom, isEditPage);
+                DrawSliceActionPills(g, sl, st, pr, bounds, visTop, visRight, visBottom);
             }
         }
 
-        private void DrawTilesInRange(Graphics g, Rectangle pr, int clipLeft, int clipRight, int clipTop, int clipBot, bool isTransformed)
+        private void DrawSelectedImageOverlay(Graphics g, ImageAnnotation im, Rectangle pr)
         {
+            var cornersPdf = im.GetRotatedCornersPts();
+            float sx = (float)(pr.Width / Math.Max(1.0, _pdfW));
+            float sy = (float)(pr.Height / Math.Max(1.0, _pdfH));
+            var cScr = new PointF[4];
+            for (int i = 0; i < 4; i++)
+            {
+                cScr[i] = new PointF(pr.Left + cornersPdf[i].X * sx, pr.Top + cornersPdf[i].Y * sy);
+                _selImgCornerPts[i] = cScr[i];
+                _selImgCorners[i] = new RectangleF(cScr[i].X - 10f, cScr[i].Y - 10f, 20f, 20f);
+            }
+
+            g.DrawPolygon(_selDashPen, cScr);
+            for (int i = 0; i < 4; i++)
+                DrawCornerDot(g, cScr[i].X, cScr[i].Y);
+
+            // Top-center rotate lollipop handle (extends 26px along rotated outward -Y normal!)
+            double rad = im.RotationDeg * (Math.PI / 180.0);
+            float nx = (float)Math.Sin(rad);
+            float ny = (float)-Math.Cos(rad);
+            float topMidX = (cScr[0].X + cScr[1].X) * 0.5f;
+            float topMidY = (cScr[0].Y + cScr[1].Y) * 0.5f;
+            float hx = topMidX + nx * 26f;
+            float hy = topMidY + ny * 26f;
+            _rotHandleCenterPt = new PointF(hx, hy);
+
+            g.DrawLine(_selHandlePen, topMidX, topMidY, hx, hy);
+            float hr = (_rotatingImage || _hoverRotHandle) ? 9.5f : 8.5f;
+            var hRect = new RectangleF(hx - hr, hy - hr, hr * 2f, hr * 2f);
+            g.FillEllipse((_rotatingImage || _hoverRotHandle) ? _rotHoverBg : _selHandleBrush, hRect);
+            g.DrawEllipse(_selHandlePen, hRect);
+            var rPen = (_rotatingImage || _hoverRotHandle) ? _rotIconWhitePen : _rotIconBluePen;
+            var arcR = new RectangleF(hx - 4.2f, hy - 4.2f, 8.4f, 8.4f);
+            g.DrawArc(rPen, arcR, -55f, 260f);
+            // Tiny arrowhead tip at arc end
+            g.DrawLine(rPen, hx + 2.4f, hy - 4.2f, hx + 4.4f, hy - 1.9f);
+            g.DrawLine(rPen, hx + 2.4f, hy - 4.2f, hx + 0.1f, hy - 2.3f);
+
+            // Red Delete 'x' chip offset cleanly outside rotated TR corner (never hits rotate handle!)
+            float rx = (float)Math.Cos(rad);
+            float ry = (float)Math.Sin(rad);
+            float delX = cScr[1].X + (rx + nx) * 12f;
+            float delY = cScr[1].Y + (ry + ny) * 12f;
+            DrawSelDeleteBtn(g, delX, delY);
+
+            if (_rotatingImage)
+            {
+                string angTxt = string.Format(CultureInfo.InvariantCulture, "{0:0.#}°  •  Ctrl: Fine  •  Shift: 15°",
+                    Math.Abs(im.RotationDeg) < 0.05f ? 0f : im.RotationDeg);
+                var sz = g.MeasureString(angTxt, _tagFont);
+                float px = Math.Max(4f, Math.Min(ClientSize.Width - sz.Width - 16f, hx - sz.Width * 0.5f));
+                float py = Math.Max(4f, hy - 28f);
+                DrawPill(g, px, py, angTxt, _badgeBg, Brushes.White, _tagFont);
+            }
+            else if (_resizingImgCorner >= 0)
+            {
+                var aabb = im.GetRotatedAabbPts();
+                string dimTxt = string.Format(CultureInfo.InvariantCulture, "{0:0.0} × {1:0.0} mm",
+                    im.WidthPts * PT_TO_MM, im.HeightPts * PT_TO_MM);
+                var br = PdfRectToScreenRect(aabb, pr);
+                DrawPill(g, Math.Max(4f, br.Left), Math.Max(4f, Math.Min(ClientSize.Height - 24f, br.Bottom + 6f)), dimTxt, _badgeBg, Brushes.White, _tagFont);
+            }
+        }
+
+        private bool DrawTilesInRange(Graphics g, PageLayoutSlot sl, Rectangle pr, int clipLeft, int clipRight, int clipTop, int clipBot, bool isTransformed)
+        {
+            if (sl.Source == null || TileDrawer == null) return false;
             if (!isTransformed)
             {
                 g.CompositingMode = CompositingMode.SourceCopy;
@@ -11519,7 +13407,8 @@ namespace PdfSplitApp
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             }
 
-            foreach (var t in _source.Tiles)
+            bool drewAny = false;
+            foreach (var t in sl.Source.Tiles)
             {
                 int tileScreenTop = pr.Top + t.TopPx;
                 int tileScreenBot = tileScreenTop + t.HeightPx;
@@ -11531,17 +13420,16 @@ namespace PdfSplitApp
                 int cTop = tileScreenTop;
                 int dTop = drawTop;
                 int dBot = drawBot;
-                TileDrawer(_pageIndex, curTile, _imgW, bmp =>
+                bool ok = TileDrawer(sl.PageIndex, curTile, sl.WidthPx, bmp =>
                 {
                     try
                     {
-                        int srcX = Math.Max(0, clipLeft - pr.Left);
-                        int srcW = Math.Min(bmp.Width - srcX, clipRight - clipLeft);
-                        int srcY = dTop - cTop;
-                        int srcH = dBot - dTop;
-
-                        if (bmp.Height == curTile.HeightPx && bmp.Width == _imgW)
+                        if (bmp.Height == curTile.HeightPx && bmp.Width == sl.WidthPx)
                         {
+                            int srcX = Math.Max(0, clipLeft - pr.Left);
+                            int srcW = Math.Min(bmp.Width - srcX, clipRight - clipLeft);
+                            int srcY = dTop - cTop;
+                            int srcH = dBot - dTop;
                             if (srcW > 0 && srcH > 0 && srcY >= 0 && srcY + srcH <= bmp.Height)
                             {
                                 var dst = new Rectangle(clipLeft, dTop, srcW, srcH);
@@ -11551,32 +13439,41 @@ namespace PdfSplitApp
                         }
                         else
                         {
-                            var dst = new Rectangle(pr.Left, cTop, _imgW, curTile.HeightPx);
+                            var gsClip = g.Save();
+                            g.SetClip(new Rectangle(clipLeft, clipTop, Math.Max(0, clipRight - clipLeft), Math.Max(0, clipBot - clipTop)));
+                            var oldInterp = g.InterpolationMode;
+                            g.InterpolationMode = InterpolationMode.Bilinear;
+                            var dst = new Rectangle(pr.Left, cTop, sl.WidthPx, curTile.HeightPx);
                             g.DrawImage(bmp, dst, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
+                            g.InterpolationMode = oldInterp;
+                            g.Restore(gsClip);
                         }
                     }
                     catch { }
                 });
+                if (ok) drewAny = true;
             }
 
             g.CompositingMode = CompositingMode.SourceOver;
+            return drewAny;
         }
 
-        private void DrawCropOverlays(Graphics g, Rectangle pr, List<double> bounds, int visLeft, int visTop, int visRight, int visBottom)
+        private void DrawCropOverlays(Graphics g, PageLayoutSlot sl, PageEditState st, Rectangle pr, List<double> bounds, int visLeft, int visTop, int visRight, int visBottom, bool isEditPage)
         {
+            double sy = pr.Height / Math.Max(1.0, sl.PdfH);
             for (int s = 0; s < bounds.Count - 1; s++)
             {
-                if (s < _state.SliceDeleted.Count && _state.SliceDeleted[s]) continue;
-                CropInsets cr = (s < _state.SliceCrops.Count) ? _state.SliceCrops[s] : new CropInsets();
+                if (s < st.SliceDeleted.Count && st.SliceDeleted[s]) continue;
+                CropInsets cr = (s < st.SliceCrops.Count) ? st.SliceCrops[s] : new CropInsets();
                 if (!_cropMode && cr.IsZero) continue;
 
-                float sTop = PdfYToScreenY(bounds[s], pr);
-                float sBot = PdfYToScreenY(bounds[s + 1], pr);
+                float sTop = (float)(pr.Top + bounds[s] * sy);
+                float sBot = (float)(pr.Top + bounds[s + 1] * sy);
                 int clipT = (int)Math.Max(visTop, Math.Floor(sTop));
                 int clipB = (int)Math.Min(visBottom, Math.Ceiling(sBot));
                 if (clipB <= clipT) continue;
 
-                RectangleF rect = GetSliceCropScreenRect(s, pr, bounds);
+                RectangleF rect = GetSliceCropScreenRect(s, st, sl.PdfW, sl.PdfH, pr, bounds);
                 var gs = g.Save();
                 g.SetClip(new Rectangle(visLeft, clipT, Math.Max(0, visRight - visLeft), clipB - clipT));
 
@@ -11618,9 +13515,9 @@ namespace PdfSplitApp
                     DrawCropDot(g, rect.Right, rect.Bottom, visTop, visBottom);
 
                     // Live size pill while dragging
-                    if (_cropDragHandle != CropHandle.None && (_cropDragSlice == s || CropAll))
+                    if (isEditPage && _cropDragHandle != CropHandle.None && (_cropDragSlice == s || CropAll))
                     {
-                        double wMm = (_pdfW - cr.Left - cr.Right) * PT_TO_MM;
+                        double wMm = (sl.PdfW - cr.Left - cr.Right) * PT_TO_MM;
                         double hMm = ((bounds[s + 1] - bounds[s]) - cr.Top - cr.Bottom) * PT_TO_MM;
                         string szText = string.Format(CultureInfo.InvariantCulture,
                             "{0:0} × {1:0} mm{2}", wMm, hMm, CropAll ? "  (All)" : "");
@@ -11649,23 +13546,24 @@ namespace PdfSplitApp
             g.DrawEllipse(_cropHandleOutline, r);
         }
 
-        private void DrawSliceActionPills(Graphics g, Rectangle pr, List<double> bounds, int visTop, int visRight, int visBottom)
+        private void DrawSliceActionPills(Graphics g, PageLayoutSlot sl, PageEditState st, Rectangle pr, List<double> bounds, int visTop, int visRight, int visBottom)
         {
             int sliceCount = bounds.Count - 1;
             const float PILL_H = 38f;
             const float BTN_SZ = 32f;
             float rightMargin = _cropMode ? 22f : 12f;
+            double sy = pr.Height / Math.Max(1.0, sl.PdfH);
 
             for (int s = 0; s < sliceCount; s++)
             {
-                float sTop = PdfYToScreenY(bounds[s], pr);
-                float sBot = PdfYToScreenY(bounds[s + 1], pr);
+                float sTop = (float)(pr.Top + bounds[s] * sy);
+                float sBot = (float)(pr.Top + bounds[s + 1] * sy);
                 if (sBot < -50 || sTop > ClientSize.Height + 50) continue;
                 if (sBot - sTop < 28) continue;
 
                 bool isLast = (s == sliceCount - 1);
-                bool isDel = _state.SliceDeleted[s];
-                int rot = _state.SliceRotations[s];
+                bool isDel = st.SliceDeleted[s];
+                int rot = st.SliceRotations[s];
 
                 // Placement:
                 // - Slices with a bottom red cut line -> RIGHT ABOVE THAT RED LINE
@@ -11699,14 +13597,14 @@ namespace PdfSplitApp
                     g.DrawString(numText, _badgeFont, _tagText, pillX + 10, pillY + (PILL_H - numSz.Height) * 0.5f);
 
                     var rBtn = new RectangleF(pillX + 14 + numSz.Width, pillY + 3, resSz.Width + 24, BTN_SZ);
-                    bool hoverR = (_hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.Restore);
+                    bool hoverR = (_hoverBtnPage == sl.PageIndex && _hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.Restore);
                     if (hoverR)
                     {
                         using (var hp = RoundRect(rBtn, 14f)) g.FillPath(_pillHoverGreen, hp);
                     }
                     DrawRestoreIcon(g, rBtn.X + 12, rBtn.Y + BTN_SZ * 0.5f, _iconGreenPen);
                     g.DrawString(resText, _badgeFont, _tagA4Text, rBtn.X + 22, pillY + (PILL_H - resSz.Height) * 0.5f);
-                    _activeButtons.Add(new SliceBtnRect { SliceIndex = s, Kind = SliceBtnKind.Restore, Rect = rBtn });
+                    _activeButtons.Add(new SliceBtnRect { PageIndex = sl.PageIndex, SliceIndex = s, Kind = SliceBtnKind.Restore, Rect = rBtn });
                 }
                 else
                 {
@@ -11737,26 +13635,26 @@ namespace PdfSplitApp
 
                     // Anti-Clockwise (CCW) Rotate Button (Standard comfortable 32x32 hit target!)
                     var btnCcw = new RectangleF(cx, pillY + 3, BTN_SZ, BTN_SZ);
-                    bool hCcw = (_hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.RotateCCW);
+                    bool hCcw = (_hoverBtnPage == sl.PageIndex && _hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.RotateCCW);
                     if (hCcw) g.FillEllipse(_pillHoverBlue, btnCcw);
                     DrawRotateIcon(g, btnCcw.X + BTN_SZ * 0.5f, btnCcw.Y + BTN_SZ * 0.5f, false, hCcw ? _iconBluePen : _iconDarkPen);
-                    _activeButtons.Add(new SliceBtnRect { SliceIndex = s, Kind = SliceBtnKind.RotateCCW, Rect = btnCcw });
+                    _activeButtons.Add(new SliceBtnRect { PageIndex = sl.PageIndex, SliceIndex = s, Kind = SliceBtnKind.RotateCCW, Rect = btnCcw });
                     cx += BTN_SZ + 4;
 
                     // Clockwise (CW) Rotate Button
                     var btnCw = new RectangleF(cx, pillY + 3, BTN_SZ, BTN_SZ);
-                    bool hCw = (_hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.RotateCW);
+                    bool hCw = (_hoverBtnPage == sl.PageIndex && _hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.RotateCW);
                     if (hCw) g.FillEllipse(_pillHoverBlue, btnCw);
                     DrawRotateIcon(g, btnCw.X + BTN_SZ * 0.5f, btnCw.Y + BTN_SZ * 0.5f, true, hCw ? _iconBluePen : _iconDarkPen);
-                    _activeButtons.Add(new SliceBtnRect { SliceIndex = s, Kind = SliceBtnKind.RotateCW, Rect = btnCw });
+                    _activeButtons.Add(new SliceBtnRect { PageIndex = sl.PageIndex, SliceIndex = s, Kind = SliceBtnKind.RotateCW, Rect = btnCw });
                     cx += BTN_SZ + 4;
 
                     // Delete (Trash) Button
                     var btnDel = new RectangleF(cx, pillY + 3, BTN_SZ, BTN_SZ);
-                    bool hDel = (_hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.Delete);
+                    bool hDel = (_hoverBtnPage == sl.PageIndex && _hoverBtnSlice == s && _hoverBtnKind == SliceBtnKind.Delete);
                     if (hDel) g.FillEllipse(_pillHoverRed, btnDel);
                     DrawTrashIcon(g, btnDel.X + BTN_SZ * 0.5f, btnDel.Y + BTN_SZ * 0.5f, _iconRedPen);
-                    _activeButtons.Add(new SliceBtnRect { SliceIndex = s, Kind = SliceBtnKind.Delete, Rect = btnDel });
+                    _activeButtons.Add(new SliceBtnRect { PageIndex = sl.PageIndex, SliceIndex = s, Kind = SliceBtnKind.Delete, Rect = btnDel });
                 }
             }
         }
@@ -11844,16 +13742,17 @@ namespace PdfSplitApp
             g.DrawLine(pen, cx - 4.3f, cy - 1.0f, cx - 3.0f, cy - 4.2f);
         }
 
-        private void DrawSliceHeightTags(Graphics g, Rectangle pr, List<double> bounds)
+        private void DrawSliceHeightTags(Graphics g, PageLayoutSlot sl, PageEditState st, Rectangle pr, List<double> bounds)
         {
-            if (_state.Cuts.Count == 0 || _pdfH <= 0) return;
+            if (st.Cuts.Count == 0 || sl.PdfH <= 0) return;
             int visLeft = Math.Max(0, pr.Left);
+            double sy = pr.Height / Math.Max(1.0, sl.PdfH);
             for (int i = 0; i < bounds.Count - 1; i++)
             {
                 double hPts = bounds[i + 1] - bounds[i];
                 if (hPts < 4) continue;
-                float yTop = PdfYToScreenY(bounds[i], pr);
-                float yBot = PdfYToScreenY(bounds[i + 1], pr);
+                float yTop = (float)(pr.Top + bounds[i] * sy);
+                float yBot = (float)(pr.Top + bounds[i + 1] * sy);
                 if (yBot < 0 || yTop > ClientSize.Height) continue;
                 if (yBot - yTop < 26) continue;
 
@@ -11940,6 +13839,8 @@ namespace PdfSplitApp
 
         private void DrawMultiplyHighlightersOnCanvas(
             Graphics g,
+            PageLayoutSlot sl,
+            PageEditState stPage,
             Rectangle pr,
             List<double> bounds,
             int visLeft,
@@ -11956,12 +13857,12 @@ namespace PdfSplitApp
             var rectList = new List<Rectangle>();
             var visRect = new Rectangle(visLeft, visTop, visRight - visLeft, visBottom - visTop);
 
-            for (int i = 0; i < _state.Annotations.Strokes.Count; i++)
+            for (int i = 0; i < stPage.Annotations.Strokes.Count; i++)
             {
-                var st = _state.Annotations.Strokes[i];
+                var st = stPage.Annotations.Strokes[i];
                 if (!st.IsHighlighter || st.IsEraser || st.Points == null || st.Points.Count == 0) continue;
                 var bPts = st.GetBoundsPts();
-                var srF = PdfRectToScreenRect(bPts, pr);
+                var srF = new RectangleF(pr.Left + bPts.X * (float)sx, pr.Top + bPts.Y * (float)sy, bPts.Width * (float)sx, bPts.Height * (float)sy);
                 var sr = Rectangle.Intersect(visRect, Rectangle.FromLTRB(
                     (int)Math.Floor(srF.Left) - 2,
                     (int)Math.Floor(srF.Top) - 2,
@@ -11995,7 +13896,7 @@ namespace PdfSplitApp
             }
 
             // If no TileDrawer or page is missing source, fallback cleanly to translucent draw
-            if (TileDrawer == null || _source == null)
+            if (TileDrawer == null || sl.Source == null)
             {
                 foreach (var st in hiList)
                     AnnotationRenderer.DrawInkStroke(g, st, 0, 0, pr.Left, pr.Top, sx, sy, avgScale);
@@ -12011,10 +13912,10 @@ namespace PdfSplitApp
                 {
                     for (int s = 0; s < bounds.Count - 1; s++)
                     {
-                        int rot = (s < _state.SliceRotations.Count) ? _state.SliceRotations[s] : 0;
+                        int rot = (s < stPage.SliceRotations.Count) ? stPage.SliceRotations[s] : 0;
                         if (rot == 0) continue;
-                        float sT = PdfYToScreenY(bounds[s], pr);
-                        float sB = PdfYToScreenY(bounds[s + 1], pr);
+                        float sT = (float)(pr.Top + bounds[s] * sy);
+                        float sB = (float)(pr.Top + bounds[s + 1] * sy);
                         if (grpRect.Bottom > sT && grpRect.Top < sB) { touchesRotated = true; break; }
                     }
                 }
@@ -12039,7 +13940,7 @@ namespace PdfSplitApp
                         pg.InterpolationMode = InterpolationMode.NearestNeighbor;
                         pg.PixelOffsetMode = PixelOffsetMode.Half;
 
-                        foreach (var t in _source.Tiles)
+                        foreach (var t in sl.Source.Tiles)
                         {
                             int tileScreenTop = pr.Top + t.TopPx;
                             int tileScreenBot = tileScreenTop + t.HeightPx;
@@ -12052,11 +13953,11 @@ namespace PdfSplitApp
                             int dTop = drawTop;
                             int dBot = drawBot;
                             Rectangle gr = grpRect;
-                            TileDrawer(_pageIndex, curTile, _imgW, bmp =>
+                            TileDrawer(sl.PageIndex, curTile, sl.WidthPx, bmp =>
                             {
                                 try
                                 {
-                                    if (bmp.Height == curTile.HeightPx && bmp.Width == _imgW)
+                                    if (bmp.Height == curTile.HeightPx && bmp.Width == sl.WidthPx)
                                     {
                                         int srcX = Math.Max(0, gr.Left - pr.Left);
                                         int srcW = Math.Min(bmp.Width - srcX, gr.Width);
@@ -12073,7 +13974,7 @@ namespace PdfSplitApp
                                     else
                                     {
                                         pg.DrawImage(bmp,
-                                            new Rectangle(pr.Left - gr.Left, cTop - gr.Top, _imgW, curTile.HeightPx),
+                                            new Rectangle(pr.Left - gr.Left, cTop - gr.Top, sl.WidthPx, curTile.HeightPx),
                                             0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel);
                                     }
                                 }
@@ -12082,10 +13983,10 @@ namespace PdfSplitApp
                         }
                         // Draw Whiteout boxes / Eraser brush strokes onto the patch before Multiply highlighter
                         // so highlighting on top of erased areas behaves identically to real paper!
-                        if (_state.Annotations.HasErasers)
+                        if (stPage.Annotations.HasErasers)
                         {
                             pg.CompositingMode = CompositingMode.SourceOver;
-                            AnnotationRenderer.DrawErasersOnGraphics(pg, _state.Annotations, 0, 0, pr.Left - grpRect.Left, pr.Top - grpRect.Top, sx, sy);
+                            AnnotationRenderer.DrawErasersOnGraphics(pg, stPage.Annotations, 0, 0, pr.Left - grpRect.Left, pr.Top - grpRect.Top, sx, sy);
                         }
                     }
 
@@ -12155,7 +14056,7 @@ namespace PdfSplitApp
                 g.DrawPath(pen, path);
             }
 
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             using (var titleBrush = new SolidBrush(Color.FromArgb(30, 41, 59)))
             using (var subBrush = new SolidBrush(Color.FromArgb(100, 116, 139)))
             {
@@ -12215,6 +14116,11 @@ namespace PdfSplitApp
                 _tagFont.Dispose();
                 _emptyTitleFont.Dispose();
                 _emptySubFont.Dispose();
+                _rotHoverBg.Dispose();
+                _rotIconWhitePen.Dispose();
+                _rotIconBluePen.Dispose();
+                _skelTextBrush.Dispose();
+                _skelBorderPen.Dispose();
                 _selDashPen.Dispose();
                 _selDelBrush.Dispose();
                 _selHandleBrush.Dispose();

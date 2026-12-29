@@ -73,6 +73,7 @@ namespace PdfSplitApp
 
         private System.Windows.Forms.Timer _autoScrollTimer;
         private readonly ContextMenuStrip _ctxMenu;
+        private Font _ctxBoldFont;
         private int _ctxCardIndex = -1;
 
         private readonly SolidBrush _hoverCardBg = new SolidBrush(Color.FromArgb(239, 246, 255));
@@ -122,12 +123,16 @@ namespace PdfSplitApp
         public static bool IsSupportedExternalFile(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
-            string ext = Path.GetExtension(path);
-            if (string.IsNullOrEmpty(ext)) return false;
-            ext = ext.ToLowerInvariant();
-            return ext == ".pdf" || ext == ".jpg" || ext == ".jpeg" ||
-                   ext == ".png" || ext == ".bmp" || ext == ".gif" ||
-                   ext == ".tif" || ext == ".tiff";
+            try
+            {
+                string ext = Path.GetExtension(path);
+                if (string.IsNullOrEmpty(ext)) return false;
+                ext = ext.ToLowerInvariant();
+                return ext == ".pdf" || ext == ".jpg" || ext == ".jpeg" ||
+                       ext == ".png" || ext == ".bmp" || ext == ".gif" ||
+                       ext == ".tif" || ext == ".tiff";
+            }
+            catch { return false; }
         }
 
         public PageGridCanvas()
@@ -169,6 +174,7 @@ namespace PdfSplitApp
                     {
                         ScrollY = ny;
                         UpdateDropTarget(new Point(_mouseX, _mouseY));
+                        _lastExternalDropIdx = _dropIndex;
                         if (OnContentMetricsChanged != null) OnContentMetricsChanged();
                         Invalidate();
                     }
@@ -180,14 +186,22 @@ namespace PdfSplitApp
         {
             _ctxMenu.Opening += (s, e) =>
             {
-                _ctxMenu.Items.Clear();
+                while (_ctxMenu.Items.Count > 0)
+                {
+                    var old = _ctxMenu.Items[0];
+                    _ctxMenu.Items.RemoveAt(0);
+                    old.Dispose();
+                }
+                if (_ctxBoldFont == null)
+                    _ctxBoldFont = new Font(_ctxMenu.Font, FontStyle.Bold);
+
                 if (_ctxCardIndex >= 0 && _ctxCardIndex < Cards.Count)
                 {
                     int idx = _ctxCardIndex;
                     var card = Cards[idx];
 
                     var miOpen = new ToolStripMenuItem("Open in Split / Crop View");
-                    miOpen.Font = new Font(miOpen.Font, FontStyle.Bold);
+                    miOpen.Font = _ctxBoldFont;
                     miOpen.Click += (a, b) => { if (OnOpenCardInSplitView != null) OnOpenCardInSplitView(idx); };
                     _ctxMenu.Items.Add(miOpen);
 
@@ -235,11 +249,29 @@ namespace PdfSplitApp
                 else
                 {
                     var miAdd = new ToolStripMenuItem("Add PDF / JPG / PNG Pages...");
-                    miAdd.Font = new Font(miAdd.Font, FontStyle.Bold);
+                    miAdd.Font = _ctxBoldFont;
                     miAdd.Click += (a, b) => { if (OnAddFilesRequested != null) OnAddFilesRequested(Cards.Count); };
                     _ctxMenu.Items.Add(miAdd);
                 }
             };
+        }
+
+        private void CancelInternalDrag()
+        {
+            if (_pressCard < 0 && !_isDragging) return;
+            _pressCard = -1;
+            _isDragging = false;
+            _dropIndex = -1;
+            _autoScrollTimer.Stop();
+            if (Capture) Capture = false;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
+        public void RefreshDropTargetAfterScroll()
+        {
+            if (_isDragging || _isExternalDragging)
+                UpdateDropTarget(new Point(_mouseX, _mouseY));
         }
 
         public void SetCards(List<GridCardModel> cards)
@@ -249,9 +281,8 @@ namespace PdfSplitApp
             _lastLastVis = -1;
             if (_hoverCard >= Cards.Count) _hoverCard = -1;
             _hoverAddTile = false;
-            _pressCard = -1;
-            _isDragging = false;
-            _dropIndex = -1;
+            _barButtons.Clear();
+            CancelInternalDrag();
             RecalcLayout();
             Invalidate();
         }
@@ -283,6 +314,7 @@ namespace PdfSplitApp
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            _barButtons.Clear();
             RecalcLayout();
             Invalidate();
         }
@@ -370,14 +402,24 @@ namespace PdfSplitApp
         private static int CountSupportedFiles(IDataObject data, out string[] validFiles)
         {
             validFiles = null;
-            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return 0;
-            var all = data.GetData(DataFormats.FileDrop) as string[];
+            if (data == null) return 0;
+            string[] all = null;
+            try
+            {
+                if (!data.GetDataPresent(DataFormats.FileDrop)) return 0;
+                all = data.GetData(DataFormats.FileDrop) as string[];
+            }
+            catch { return 0; }
             if (all == null || all.Length == 0) return 0;
             var list = new List<string>(all.Length);
             for (int i = 0; i < all.Length; i++)
             {
-                if (IsSupportedExternalFile(all[i]) && File.Exists(all[i]))
-                    list.Add(all[i]);
+                try
+                {
+                    if (IsSupportedExternalFile(all[i]) && File.Exists(all[i]))
+                        list.Add(all[i]);
+                }
+                catch { }
             }
             if (list.Count == 0) return 0;
             validFiles = list.ToArray();
@@ -421,6 +463,7 @@ namespace PdfSplitApp
                 {
                     _isExternalDragging = true;
                     _externalDropCount = count;
+                    _autoScrollTimer.Start();
                 }
                 else
                 {
@@ -551,7 +594,17 @@ namespace PdfSplitApp
                 _hoverCard = -1;
                 _hoverBtn = BarBtn.None;
                 _hoverAddTile = false;
+                _barButtons.Clear();
                 Invalidate();
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && (_pressCard >= 0 || _isDragging))
+            {
+                CancelInternalDrag();
             }
         }
 
@@ -570,7 +623,7 @@ namespace PdfSplitApp
             if (e.Button != MouseButtons.Left) return;
 
             var bb = HitTestBarBtn(e.Location);
-            if (bb.Kind != BarBtn.None)
+            if (bb.Kind != BarBtn.None && bb.CardIndex >= 0 && bb.CardIndex < Cards.Count)
             {
                 if (bb.Kind == BarBtn.RotateCW && OnRotateCard != null) OnRotateCard(bb.CardIndex, 90);
                 else if (bb.Kind == BarBtn.RotateCCW && OnRotateCard != null) OnRotateCard(bb.CardIndex, -90);
@@ -598,6 +651,7 @@ namespace PdfSplitApp
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
             if (_pressCard >= 0)
             {
                 int from = _pressCard;
@@ -1043,6 +1097,13 @@ namespace PdfSplitApp
             if (disposing)
             {
                 _autoScrollTimer.Dispose();
+                if (_ctxBoldFont != null) { _ctxBoldFont.Dispose(); _ctxBoldFont = null; }
+                while (_ctxMenu.Items.Count > 0)
+                {
+                    var old = _ctxMenu.Items[0];
+                    _ctxMenu.Items.RemoveAt(0);
+                    old.Dispose();
+                }
                 _ctxMenu.Dispose();
                 _hoverCardBg.Dispose(); _hoverCardPen.Dispose();
                 _paperBrush.Dispose(); _shadowBrush.Dispose(); _thumbBorder.Dispose();

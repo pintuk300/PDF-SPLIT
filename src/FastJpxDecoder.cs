@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -128,7 +129,9 @@ namespace PdfSplitApp
 
         private static int ReadU16BE(byte[] b, int o) { return (b[o] << 8) | b[o + 1]; }
         private static int ReadU32BE(byte[] b, int o) { return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]; }
-        private static int CeilDiv(int a, int b) { return a >= 0 ? (a + b - 1) / b : a / b; }
+        private static uint ReadU32BEU(byte[] b, int o) { return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3]; }
+        private static int CeilDiv(int a, int b) { return a >= 0 ? (int)(((long)a + b - 1) / b) : a / b; }
+        private static long CeilDivL(long a, long b) { return a >= 0 ? (a + b - 1) / b : a / b; }
         private static int CeilDivPow2(int a, int s)
         {
             if (s <= 0) return a;
@@ -282,7 +285,67 @@ namespace PdfSplitApp
                             blen = ulen;
                         }
                         if (blen < hdr || pos + blen > input.Length) return false;
-                        if (input[pos + 4] == 'j' && input[pos + 5] == 'p' && input[pos + 6] == '2' && input[pos + 7] == 'c')
+                        byte b0 = input[pos + 4], b1 = input[pos + 5], b2 = input[pos + 6], b3 = input[pos + 7];
+                        if (b0 == 'j' && b1 == 'p' && b2 == '2' && b3 == 'h')
+                        {
+                            // Strictly verify JP2 header boxes: reject palette, sYCC, ICC, or non-identity cdef!
+                            int hp = pos + hdr;
+                            int hEnd = (int)(pos + blen);
+                            bool hasIhdr = false;
+                            while (hp + 8 <= hEnd)
+                            {
+                                uint hulen = ReadU32BEU(input, hp);
+                                int hhdr = 8;
+                                long hblen;
+                                if (hulen == 1)
+                                {
+                                    if (hp + 16 > hEnd) return false;
+                                    hblen = ((long)ReadU32BEU(input, hp + 8) << 32) | ReadU32BEU(input, hp + 12);
+                                    hhdr = 16;
+                                }
+                                else if (hulen == 0) hblen = hEnd - hp;
+                                else hblen = hulen;
+                                if (hblen < hhdr || hp + hblen > hEnd) return false;
+                                int hbData = hp + hhdr;
+                                int hbLen = (int)hblen - hhdr;
+                                byte s0 = input[hp + 4], s1 = input[hp + 5], s2 = input[hp + 6], s3 = input[hp + 7];
+                                if (s0 == 'i' && s1 == 'h' && s2 == 'd' && s3 == 'r')
+                                {
+                                    if (hbLen < 14) return false;
+                                    int nc = ReadU16BE(input, hbData + 8);
+                                    int bpc = input[hbData + 10];
+                                    int unkC = input[hbData + 12];
+                                    if ((nc != 1 && nc != 3) || bpc != 7 || unkC != 0) return false;
+                                    hasIhdr = true;
+                                }
+                                else if (s0 == 'p' && s1 == 'c' && s2 == 'l' && s3 == 'r') return false;
+                                else if (s0 == 'c' && s1 == 'm' && s2 == 'a' && s3 == 'p') return false;
+                                else if (s0 == 'c' && s1 == 'o' && s2 == 'l' && s3 == 'r')
+                                {
+                                    if (hbLen < 7) return false;
+                                    int meth = input[hbData];
+                                    if (meth != 1) return false;
+                                    uint enumCs = ReadU32BEU(input, hbData + 3);
+                                    if (enumCs != 16u && enumCs != 17u) return false;
+                                }
+                                else if (s0 == 'c' && s1 == 'd' && s2 == 'e' && s3 == 'f')
+                                {
+                                    if (hbLen < 2) return false;
+                                    int nch = ReadU16BE(input, hbData);
+                                    if (hbLen < 2 + nch * 6) return false;
+                                    for (int ci = 0; ci < nch; ci++)
+                                    {
+                                        int cn = ReadU16BE(input, hbData + 2 + ci * 6);
+                                        int typ = ReadU16BE(input, hbData + 4 + ci * 6);
+                                        int asoc = ReadU16BE(input, hbData + 6 + ci * 6);
+                                        if (typ != 0 || cn != ci || asoc != ci + 1) return false;
+                                    }
+                                }
+                                hp += (int)hblen;
+                            }
+                            if (!hasIhdr) return false;
+                        }
+                        if (b0 == 'j' && b1 == 'p' && b2 == '2' && b3 == 'c')
                         {
                             csStart = pos + hdr;
                             csEnd = (int)(pos + blen);
@@ -318,17 +381,25 @@ namespace PdfSplitApp
                     if (mk == 0xFF51)
                     {
                         if (ml < 38) return false;
-                        xsiz = ReadU32BE(input, ms + 2);
-                        ysiz = ReadU32BE(input, ms + 6);
-                        xosiz = ReadU32BE(input, ms + 10);
-                        yosiz = ReadU32BE(input, ms + 14);
-                        xtsiz = ReadU32BE(input, ms + 18);
-                        ytsiz = ReadU32BE(input, ms + 22);
-                        xtosiz = ReadU32BE(input, ms + 26);
-                        ytosiz = ReadU32BE(input, ms + 30);
+                        uint uXsiz = ReadU32BEU(input, ms + 2);
+                        uint uYsiz = ReadU32BEU(input, ms + 6);
+                        uint uXosiz = ReadU32BEU(input, ms + 10);
+                        uint uYosiz = ReadU32BEU(input, ms + 14);
+                        uint uXtsiz = ReadU32BEU(input, ms + 18);
+                        uint uYtsiz = ReadU32BEU(input, ms + 22);
+                        uint uXtosiz = ReadU32BEU(input, ms + 26);
+                        uint uYtosiz = ReadU32BEU(input, ms + 30);
+                        if (uXsiz > int.MaxValue || uYsiz > int.MaxValue || uXosiz > int.MaxValue || uYosiz > int.MaxValue ||
+                            uXtsiz == 0 || uYtsiz == 0 || uXtsiz > int.MaxValue || uYtsiz > int.MaxValue ||
+                            uXtosiz > int.MaxValue || uYtosiz > int.MaxValue)
+                            return false;
+                        xsiz = (int)uXsiz; ysiz = (int)uYsiz; xosiz = (int)uXosiz; yosiz = (int)uYosiz;
+                        xtsiz = (int)uXtsiz; ytsiz = (int)uYtsiz; xtosiz = (int)uXtosiz; ytosiz = (int)uYtosiz;
+                        if (xtosiz > xosiz || xosiz >= xsiz || (long)xtosiz + xtsiz <= xosiz) return false;
+                        if (ytosiz > yosiz || yosiz >= ysiz || (long)ytosiz + ytsiz <= yosiz) return false;
                         csiz = ReadU16BE(input, ms + 34);
                         if (csiz != 1 && csiz != 3) return false;
-                        if (ml < 36 + csiz * 3) return false;
+                        if (ml < 38 + csiz * 3) return false;
                         for (int c = 0; c < csiz; c++)
                         {
                             int ss = input[ms + 36 + c * 3];
@@ -397,9 +468,9 @@ namespace PdfSplitApp
                     }
                     else if (mk == 0xFF53)
                     {
-                        int cIdx = (csiz < 257) ? input[ms] : ReadU16BE(input, ms);
                         int off = (csiz < 257) ? 1 : 2;
                         if (ml < off + 8) return false;
+                        int cIdx = (csiz < 257) ? input[ms] : ReadU16BE(input, ms);
                         var oc = defaultCod.Clone();
                         oc.Scod = input[ms + off];
                         oc.NumDecomp = input[ms + off + 1];
@@ -408,10 +479,12 @@ namespace PdfSplitApp
                         oc.CbStyle = input[ms + off + 4];
                         oc.Xform = input[ms + off + 5];
                         if (oc.CbStyle != 0 || oc.NumDecomp > 10 || (oc.Xform != 0 && oc.Xform != 1)) return false;
+                        if (oc.CbW > 256 || oc.CbH > 256) return false;
                         oc.PPx = new int[oc.NumDecomp + 1];
                         oc.PPy = new int[oc.NumDecomp + 1];
                         if ((oc.Scod & 0x01) != 0)
                         {
+                            if (ml < off + 8 + oc.NumDecomp + 1) return false;
                             for (int r = 0; r <= oc.NumDecomp; r++)
                             {
                                 int pb = input[ms + off + 6 + r];
@@ -427,8 +500,9 @@ namespace PdfSplitApp
                     }
                     else if (mk == 0xFF5D)
                     {
-                        int cIdx = (csiz < 257) ? input[ms] : ReadU16BE(input, ms);
                         int off = (csiz < 257) ? 1 : 2;
+                        if (ml < off + 3) return false;
+                        int cIdx = (csiz < 257) ? input[ms] : ReadU16BE(input, ms);
                         int qs, gb; int[] ex, mn;
                         if (!ParseQuant(input, ms + off, ml - 2 - off, out qs, out gb, out ex, out mn)) return false;
                         var packed = new int[2 + ex.Length + mn.Length];
@@ -479,13 +553,24 @@ namespace PdfSplitApp
                         Array.Copy(qp, 2, cc.Exp, 0, n);
                         Array.Copy(qp, 2 + n, cc.Mant, 0, n);
                     }
+                    if ((cc.QuantStyle == 0 || cc.QuantStyle == 2) && (cc.Exp == null || cc.Exp.Length < 1 + 3 * cc.NumDecomp))
+                        return false;
                     compCod[c] = cc;
                 }
 
-                int numTilesX = CeilDiv(xsiz - xtosiz, xtsiz);
-                int numTilesY = CeilDiv(ysiz - ytosiz, ytsiz);
-                int numTiles = numTilesX * numTilesY;
-                if (numTiles <= 0 || numTiles > 65536) return false;
+                if (defaultCod.Mct != 0 && csiz == 3)
+                {
+                    if (compCod[0].Xform != compCod[1].Xform || compCod[0].Xform != compCod[2].Xform)
+                        return false;
+                }
+
+                long ntxL = CeilDivL((long)xsiz - xtosiz, xtsiz);
+                long ntyL = CeilDivL((long)ysiz - ytosiz, ytsiz);
+                long ntL = ntxL * ntyL;
+                if (ntxL <= 0 || ntyL <= 0 || ntL <= 0 || ntL > 65536) return false;
+                int numTilesX = (int)ntxL;
+                int numTilesY = (int)ntyL;
+                int numTiles = (int)ntL;
 
                 var tileParts = new List<TilePart>[numTiles];
                 for (int i = 0; i < numTiles; i++) tileParts[i] = new List<TilePart>(6);
@@ -507,10 +592,11 @@ namespace PdfSplitApp
                     if (tpEnd <= p + 12 || tpEnd > csEnd) return false;
 
                     int q = p + 12;
+                    bool foundSod = false;
                     while (q + 2 <= tpEnd)
                     {
                         int tmk = ReadU16BE(input, q);
-                        if (tmk == 0xFF93) { q += 2; break; }
+                        if (tmk == 0xFF93) { q += 2; foundSod = true; break; }
                         if (q + 4 > tpEnd) return false;
                         int tml = ReadU16BE(input, q + 2);
                         if (tml < 2 || q + 2 + tml > tpEnd) return false;
@@ -518,7 +604,7 @@ namespace PdfSplitApp
                         else return false;
                         q += 2 + tml;
                     }
-                    if (q > tpEnd) return false;
+                    if (!foundSod || q > tpEnd) return false;
 
                     tileParts[isot].Add(new TilePart { DataStart = q, DataEnd = tpEnd, TpSot = tpsot });
                     p = tpEnd;
@@ -532,10 +618,10 @@ namespace PdfSplitApp
                 {
                     int tx = tileIdx % numTilesX;
                     int ty = tileIdx / numTilesX;
-                    int tx0 = Math.Max(xtosiz + tx * xtsiz, xosiz);
-                    int ty0 = Math.Max(ytosiz + ty * ytsiz, yosiz);
-                    int tx1 = Math.Min(xtosiz + (tx + 1) * xtsiz, xsiz);
-                    int ty1 = Math.Min(ytosiz + (ty + 1) * ytsiz, ysiz);
+                    int tx0 = (int)Math.Max((long)xtosiz + (long)tx * xtsiz, xosiz);
+                    int ty0 = (int)Math.Max((long)ytosiz + (long)ty * ytsiz, yosiz);
+                    int tx1 = (int)Math.Min((long)xtosiz + (long)(tx + 1) * xtsiz, xsiz);
+                    int ty1 = (int)Math.Min((long)ytosiz + (long)(ty + 1) * ytsiz, ysiz);
                     int tw = tx1 - tx0;
                     int th = ty1 - ty0;
                     if (tw <= 0 || th <= 0) return true;
@@ -1138,6 +1224,7 @@ namespace PdfSplitApp
             }
 
             int numBps = cc.GuardBits + exp - 1;
+            if (numBps > 31) throw new InvalidDataException("JPX bitplane overflow");
             int gainLog2 = (type == 0) ? 0 : (type == 3 ? 2 : 1);
             float stepSize = (float)(Math.Pow(2.0, 8 + gainLog2 - exp) * (1.0 + mant / 2048.0));
 
@@ -1245,9 +1332,14 @@ namespace PdfSplitApp
                             }
                         }
 
-                        while (br.ReadBit() == 1) cb.Lblock++;
-
-                        int byteLen = br.ReadBits(cb.Lblock + FloorLog2(numPasses));
+                        while (br.ReadBit() == 1)
+                        {
+                            cb.Lblock++;
+                            if (cb.Lblock > 30) throw new InvalidDataException("JPX lblock overflow");
+                        }
+                        int lenBits = cb.Lblock + FloorLog2(numPasses);
+                        if (lenBits > 30) throw new InvalidDataException("JPX packet length overflow");
+                        int byteLen = br.ReadBits(lenBits);
                         cb.TotalPasses += numPasses;
                         if (byteLen > 0)
                         {
@@ -1267,7 +1359,7 @@ namespace PdfSplitApp
             {
                 var cb = contribBlocks[k];
                 int len = contribLens[k];
-                if (bodyPos + len > end) len = Math.Max(0, end - bodyPos);
+                if (len > end - bodyPos) len = Math.Max(0, end - bodyPos);
                 if (len > 0)
                 {
                     if (cb.Segments == null) cb.Segments = new List<SegSlice>(4);
@@ -1418,6 +1510,7 @@ namespace PdfSplitApp
 
             int bpStart = numBps - 1 - cb.ZeroBitPlanes;
             if (bpStart < 0) return;
+            if (bpStart >= 31) throw new InvalidDataException("JPX bpStart overflow");
 
             byte[] stream;
             int streamStart;

@@ -33,13 +33,31 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) { _hover = false; _pressed = false; }
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        internal static Color ResolveOpaqueBackColor(Control ctrl)
+        {
+            Control cur = ctrl != null ? ctrl.Parent : null;
+            while (cur != null)
+            {
+                if (cur.BackColor.A == 255) return cur.BackColor;
+                cur = cur.Parent;
+            }
+            return Color.White;
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(ResolveOpaqueBackColor(this));
 
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Color bg = !Enabled ? Color.White
@@ -269,9 +287,10 @@ namespace PdfSplitApp
             }
         }
 
-        private static GraphicsPath RoundRect(RectangleF r, float radius)
+        internal static GraphicsPath RoundRect(RectangleF r, float radius)
         {
-            float d = radius * 2f;
+            float maxD = Math.Max(0.1f, Math.Min(r.Width, r.Height));
+            float d = Math.Min(Math.Max(0.1f, radius * 2f), maxD);
             var path = new GraphicsPath();
             path.AddArc(r.X, r.Y, d, d, 180, 90);
             path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
@@ -307,29 +326,39 @@ namespace PdfSplitApp
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) _hover = false;
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(AnnotToolButton.ResolveOpaqueBackColor(this));
 
             var outer = new RectangleF(1.0f, 1.0f, Width - 2.5f, Height - 2.5f);
             var inner = new RectangleF(3.5f, 3.5f, Width - 7.5f, Height - 7.5f);
+            if (inner.Width <= 0.5f || inner.Height <= 0.5f) return;
 
-            if (_selected)
+            if (Enabled && _selected)
             {
                 using (var ring = new Pen(Color.FromArgb(37, 99, 235), 1.8f))
                     g.DrawEllipse(ring, outer);
             }
-            else if (_hover)
+            else if (Enabled && _hover)
             {
                 using (var ring = new Pen(Color.FromArgb(148, 163, 184), 1.2f))
                     g.DrawEllipse(ring, outer);
             }
 
-            using (var br = new SolidBrush(SwatchColor))
-            using (var border = new Pen(Color.FromArgb(110, 0, 0, 0), 1.0f))
+            Color drawCol = Enabled ? SwatchColor : Color.FromArgb(110, SwatchColor.R, SwatchColor.G, SwatchColor.B);
+            using (var br = new SolidBrush(drawCol))
+            using (var border = new Pen(Color.FromArgb(Enabled ? 110 : 60, 0, 0, 0), 1.0f))
             {
                 g.FillEllipse(br, inner);
                 g.DrawEllipse(border, inner);
@@ -370,12 +399,20 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) { _hover = false; _pressed = false; }
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(AnnotToolButton.ResolveOpaqueBackColor(this));
 
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Color bg = !Enabled ? Color.FromArgb(248, 250, 252)
@@ -391,7 +428,7 @@ namespace PdfSplitApp
                 : _active ? Color.FromArgb(146, 64, 14)
                 : Color.FromArgb(51, 65, 85);
 
-            using (var path = RoundRect(r, 4f))
+            using (var path = AnnotToolButton.RoundRect(r, 4f))
             using (var bb = new SolidBrush(bg))
             using (var bp = new Pen(border, _active ? 1.35f : 1.0f))
             {
@@ -450,9 +487,10 @@ namespace PdfSplitApp
             }
         }
 
-        private static GraphicsPath RoundRect(RectangleF r, float radius)
+        internal static GraphicsPath RoundRect(RectangleF r, float radius)
         {
-            float d = radius * 2f;
+            float maxD = Math.Max(0.1f, Math.Min(r.Width, r.Height));
+            float d = Math.Min(Math.Max(0.1f, radius * 2f), maxD);
             var path = new GraphicsPath();
             path.AddArc(r.X, r.Y, d, d, 180, 90);
             path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
@@ -496,12 +534,20 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) { _hover = false; _pressed = false; }
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(AnnotToolButton.ResolveOpaqueBackColor(this));
 
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Color bg = !Enabled ? Color.FromArgb(248, 250, 252)
@@ -513,7 +559,7 @@ namespace PdfSplitApp
                 : _hover ? Color.FromArgb(148, 163, 184)
                 : Color.FromArgb(203, 213, 225);
 
-            using (var path = RoundRect(r, 4f))
+            using (var path = AnnotToolButton.RoundRect(r, 4f))
             using (var bb = new SolidBrush(bg))
             using (var bp = new Pen(border, !_autoMode ? 1.3f : 1.0f))
             {
@@ -547,17 +593,21 @@ namespace PdfSplitApp
 
             // Solid active color bar at bottom (exact current eraser color!)
             var bar = new RectangleF(4.5f, Height - 7.5f, Width - 9.0f, 4.5f);
-            using (var barBrush = new SolidBrush(Color.FromArgb(255, _activeColor.R, _activeColor.G, _activeColor.B)))
-            using (var barBorder = new Pen(Color.FromArgb(135, 15, 23, 42), 0.85f))
+            if (bar.Width > 0.5f && bar.Height > 0.5f && bar.Top >= 0f)
             {
-                g.FillRectangle(barBrush, bar);
-                g.DrawRectangle(barBorder, bar.X, bar.Y, bar.Width, bar.Height);
+                using (var barBrush = new SolidBrush(Color.FromArgb(255, _activeColor.R, _activeColor.G, _activeColor.B)))
+                using (var barBorder = new Pen(Color.FromArgb(135, 15, 23, 42), 0.85f))
+                {
+                    g.FillRectangle(barBrush, bar);
+                    g.DrawRectangle(barBorder, bar.X, bar.Y, bar.Width, bar.Height);
+                }
             }
         }
 
-        private static GraphicsPath RoundRect(RectangleF r, float radius)
+        internal static GraphicsPath RoundRect(RectangleF r, float radius)
         {
-            float d = radius * 2f;
+            float maxD = Math.Max(0.1f, Math.Min(r.Width, r.Height));
+            float d = Math.Min(Math.Max(0.1f, radius * 2f), maxD);
             var path = new GraphicsPath();
             path.AddArc(r.X, r.Y, d, d, 180, 90);
             path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
@@ -594,12 +644,20 @@ namespace PdfSplitApp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) { _pressed = true; Invalidate(); } }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) { _hover = false; _pressed = false; }
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(AnnotToolButton.ResolveOpaqueBackColor(this));
 
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Color bg = !Enabled ? Color.FromArgb(248, 250, 252)
@@ -654,9 +712,10 @@ namespace PdfSplitApp
             }
         }
 
-        private static GraphicsPath RoundRect(RectangleF r, float radius)
+        internal static GraphicsPath RoundRect(RectangleF r, float radius)
         {
-            float d = radius * 2f;
+            float maxD = Math.Max(0.1f, Math.Min(r.Width, r.Height));
+            float d = Math.Min(Math.Max(0.1f, radius * 2f), maxD);
             var path = new GraphicsPath();
             path.AddArc(r.X, r.Y, d, d, 180, 90);
             path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
